@@ -465,13 +465,47 @@ add_custom_target(scamp_probe
 )
 
 #-------------------- GPU backends (optional)
+# One GPU backend at most per build:
+#   USE_VULKAN=ON  Vulkan Compute (on macOS through MoltenVK). It disables Metal.
+#   USE_METAL      Metal, ON by default on Apple Silicon. Used when metal-cpp is found in
+#                  METAL_CPP_DIR, $ENV{METAL_CPP_DIR} or ${DeepSkyROOT}/include/metal-cpp;
+#                  without metal-cpp the build has no GPU backend.
+#   neither        CPU only.
 # Backend.cpp is always compiled (contains the Backend::create() factory)
 set(GPU_SRC "${CMAKE_SOURCE_DIR}/src/gpu/Backend.cpp")
 set(GPU_LIBS "")
 set(GPU_DEFINITIONS "")
+set(DST_GPU_BACKEND_NAME "cpu")   # name() of the backend Backend::create() returns with a working GPU
+
+option(USE_VULKAN "Enable the Vulkan Compute GPU backend (disables Metal)" OFF)
+set(_use_metal_default OFF)
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    set(_use_metal_default ON)
+endif()
+option(USE_METAL "Enable the Metal GPU backend (default ON on Apple Silicon, needs metal-cpp)" ${_use_metal_default})
+set(METAL_CPP_DIR "" CACHE PATH "Folder of metal-cpp, the one that contains Foundation/ and Metal/")
+
+set(USE_METAL_RESOLVED OFF)
+if(USE_VULKAN)
+    if(USE_METAL)
+        message("${Yellow}-- USE_VULKAN=ON: the Metal backend is disabled${ColourReset}")
+    endif()
+elseif(USE_METAL)
+    if(NOT APPLE)
+        message(FATAL_ERROR "USE_METAL=ON: Metal exists only on macOS. Configure with -DUSE_METAL=OFF.")
+    endif()
+    find_path(METAL_CPP_INCLUDE Foundation/Foundation.hpp
+        HINTS "${METAL_CPP_DIR}" "$ENV{METAL_CPP_DIR}" "${DeepSkyROOT}/include/metal-cpp")
+    if(METAL_CPP_INCLUDE)
+        set(USE_METAL_RESOLVED ON)
+    else()
+        message("${Yellow}-- Metal backend OFF: metal-cpp not found. Download it from "
+                "https://developer.apple.com/metal/cpp/ into ${DeepSkyROOT}/include/metal-cpp, "
+                "or configure with -DMETAL_CPP_DIR=<folder that contains Foundation/ and Metal/>${ColourReset}")
+    endif()
+endif()
 
 # ---- Vulkan Compute backend ----
-option(USE_VULKAN "Enable Vulkan Compute GPU backend" OFF)
 if(USE_VULKAN)
     find_package(Vulkan REQUIRED)
     message("${Green}-- Vulkan FOUND:${ColourReset} ${Vulkan_LIBRARIES}")
@@ -510,8 +544,34 @@ if(USE_VULKAN)
     list(APPEND GPU_SRC "${CMAKE_SOURCE_DIR}/src/gpu/VulkanBackend.cpp")
     list(APPEND GPU_LIBS Vulkan::Vulkan)
     list(APPEND GPU_DEFINITIONS USE_VULKAN DST_VULKAN_SPIRV_PATH="${SHADER_SPV}")
+    set(DST_GPU_BACKEND_NAME "vulkan")
     message("${Green}-- USE_VULKAN enabled.  SPIR-V -> ${SHADER_SPV}${ColourReset}")
 endif()
+
+# ---- Metal backend ----
+# The MSL source (DSTmorph_ops.h + shaders/morpho.metal) is embedded in libDSTools and compiled at
+# runtime by MetalBackend (newLibrary): no Xcode and no metallib at build time.
+if(USE_METAL_RESOLVED)
+    set(METAL_MSL_CPP "${GENERATED_DIR}/src/morpho_msl.cpp")
+    add_custom_command(
+        OUTPUT  ${METAL_MSL_CPP}
+        COMMAND ${CMAKE_COMMAND}
+                -DOPS_HEADER=${CMAKE_SOURCE_DIR}/include/DSTools/DSTmorph_ops.h
+                -DKERNELS=${CMAKE_SOURCE_DIR}/src/gpu/shaders/morpho.metal
+                -DOUTPUT=${METAL_MSL_CPP}
+                -P ${CMAKE_SOURCE_DIR}/cmake/EmbedMSL.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/include/DSTools/DSTmorph_ops.h
+                ${CMAKE_SOURCE_DIR}/src/gpu/shaders/morpho.metal
+                ${CMAKE_SOURCE_DIR}/cmake/EmbedMSL.cmake
+        COMMENT "Embedding DSTmorph_ops.h + morpho.metal -> morpho_msl.cpp  [Metal]"
+        VERBATIM
+    )
+    list(APPEND GPU_SRC "${CMAKE_SOURCE_DIR}/src/gpu/MetalBackend.cpp" ${METAL_MSL_CPP})
+    list(APPEND GPU_DEFINITIONS USE_METAL)
+    set(DST_GPU_BACKEND_NAME "metal")
+    message("${Green}-- USE_METAL enabled.  metal-cpp -> ${METAL_CPP_INCLUDE}${ColourReset}")
+endif()
+list(APPEND GPU_DEFINITIONS DST_GPU_BACKEND_NAME="${DST_GPU_BACKEND_NAME}")
 
 # ---- MPI backend ----
 option(USE_MPI "Enable MPI domain-decomposition backend" OFF)
@@ -558,6 +618,11 @@ target_link_libraries(DSTools PUBLIC
 target_compile_definitions(DSTools PUBLIC ${GPU_DEFINITIONS})
 if(USE_VULKAN)
     add_dependencies(DSTools morpho_spv)
+endif()
+if(USE_METAL_RESOLVED)
+    # metal-cpp stays private: no installed header includes it, downstream projects do not need it
+    target_include_directories(DSTools SYSTEM PRIVATE ${METAL_CPP_INCLUDE})
+    target_link_libraries(DSTools PRIVATE "-framework Metal" "-framework Foundation")
 endif()
 
 #-------------------- FitsViewer
@@ -727,7 +792,7 @@ message("${Green}-- DSTools          :${ColourReset} ${DSTools_NUMERIC_VERSION}"
 message("${Green}-- Qt6              :${ColourReset} ${Qt6_FOUND} ${Qt6_VERSION}")
 message("${Green}-- asdf2fits        :${ColourReset} ${ASDF2FITS_USABLE}")
 message("${Green}-- solve-field      :${ColourReset} ${ASTROMETRY_NET_SOLVE_FIELD}")
-message("${Green}-- GPU backends     :${ColourReset} Vulkan ${USE_VULKAN}, MPI ${USE_MPI}")
+message("${Green}-- GPU backends     :${ColourReset} Metal ${USE_METAL_RESOLVED}, Vulkan ${USE_VULKAN}, MPI ${USE_MPI} (Backend::create() -> ${DST_GPU_BACKEND_NAME})")
 message("${Green}-- Install prefix   :${ColourReset} ${CMAKE_INSTALL_PREFIX}")
 if(WITH_ASAN)
     message("${Yellow}--                    AddressSanitizer build: installing it replaces the release libDSTools${ColourReset}")

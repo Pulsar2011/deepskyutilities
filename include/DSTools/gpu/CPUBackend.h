@@ -27,6 +27,7 @@ namespace DST { namespace GPU {
 class CPUBackend : public Backend
 {
 public:
+    const char* name() const override { return "cpu"; }
     bool available() const override { return true; }
 
     // ------------------------------------------------------------------

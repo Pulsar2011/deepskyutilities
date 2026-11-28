@@ -60,6 +60,9 @@ MPIBackend::MPIBackend(MPI_Comm comm, Backend* perNodeBackend)
     if(perNodeBackend)
         perNode_.reset(perNodeBackend);   // takes ownership
     else
+        // FIXME (potential bug, untested): with USE_MPI, Backend::create() builds an MPIBackend
+        // first, whose constructor calls Backend::create() again, without end. The per-node
+        // backend must be created without the MPI branch of the factory.
         perNode_ = Backend::create();     // auto-select on each node
 }
 

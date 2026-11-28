@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>   // std::strcmp
 #include <memory>
 
 #include <DSTools/DSTmorpho.h>   // ktype, DST::Morphology::ops::fold_op
@@ -25,7 +26,7 @@ namespace DST { namespace GPU {
 
 /// Opaque handle to a device-side memory allocation.
 /// `ptr` is the device address (type depends on backend: void* for CPU/CUDA,
-/// id<MTLBuffer> for Metal, etc.).  `bytes` is the allocation size.
+/// MTL::Buffer* for Metal, etc.).  `bytes` is the allocation size.
 struct DeviceBuffer
 {
     void*  ptr   = nullptr;
@@ -57,16 +58,26 @@ template<> struct PixelTypeOf<float>    { static constexpr PixelType value = Pix
 /// Abstract backend interface.
 ///
 /// Concrete implementations: CPUBackend (always available),
+/// MetalBackend (#ifdef USE_METAL), VulkanBackend (#ifdef USE_VULKAN),
 /// CUDABackend (#ifdef USE_CUDA), HIPBackend (#ifdef USE_HIP),
-/// VulkanBackend (#ifdef USE_VULKAN), MPIBackend (#ifdef USE_MPI).
+/// MPIBackend (#ifdef USE_MPI). One GPU backend at most is compiled into a build.
 class Backend
 {
 public:
     virtual ~Backend() = default;
 
+    /// Short backend name: "cpu", "metal", "vulkan", "cuda", "hip" or "mpi".
+    virtual const char* name() const = 0;
+
     /// Returns true if the backend is actually available at runtime
-    /// (e.g. CUDA device present, Vulkan driver loaded).
+    /// (e.g. CUDA device present, Vulkan driver loaded). Always true for CPUBackend.
     virtual bool available() const = 0;
+
+    /// True when runKernel() does not run the plain CPU loop of CPUBackend: the backend
+    /// is available and is not the CPU one. The GPU wrappers (DSTmorph_gpu.h) and
+    /// starFinder take the GPUContext path only then; otherwise they use the
+    /// multi-threaded CPU morphology.
+    bool accelerated() const { return available() && std::strcmp(name(), "cpu") != 0; }
 
     // ------------------------------------------------------------------
     // Memory management
@@ -116,7 +127,8 @@ public:
     // Factory
     // ------------------------------------------------------------------
     /// Create the best available backend for the current platform.
-    /// Selection order: CUDA → HIP → Vulkan → CPU.
+    /// Selection order: MPI → CUDA → HIP → Metal → Vulkan → CPU, among the backends
+    /// compiled in. The environment variable DST_BACKEND=cpu forces the CPUBackend.
     static std::unique_ptr<Backend> create();
 };
 

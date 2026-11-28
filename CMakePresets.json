@@ -28,16 +28,54 @@
                 "CMAKE_BUILD_TYPE": "Debug",
                 "WITH_ASAN": "ON"
             }
+        },
+        {
+            "name": "metal",
+            "displayName": "Release build with the Metal GPU backend in build-metal/ (macOS)",
+            "binaryDir": "${sourceDir}/build-metal",
+            "warnings": { "dev": false },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "USE_METAL": "ON",
+                "USE_VULKAN": "OFF"
+            }
+        },
+        {
+            "name": "vulkan",
+            "displayName": "Release build with the Vulkan GPU backend in build-vulkan/",
+            "binaryDir": "${sourceDir}/build-vulkan",
+            "warnings": { "dev": false },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "USE_VULKAN": "ON"
+            }
+        },
+        {
+            "name": "cpu",
+            "displayName": "Release build without GPU backend in build-cpu/",
+            "binaryDir": "${sourceDir}/build-cpu",
+            "warnings": { "dev": false },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "USE_METAL": "OFF",
+                "USE_VULKAN": "OFF"
+            }
         }
     ],
     "buildPresets": [
         { "name": "default", "configurePreset": "default" },
         { "name": "debug", "configurePreset": "debug" },
-        { "name": "asan", "configurePreset": "asan" }
+        { "name": "asan", "configurePreset": "asan" },
+        { "name": "metal", "configurePreset": "metal" },
+        { "name": "vulkan", "configurePreset": "vulkan" },
+        { "name": "cpu", "configurePreset": "cpu" }
     ],
     "testPresets": [
         { "name": "default", "configurePreset": "default", "output": { "outputOnFailure": true } },
         { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
-        { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } }
+        { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } },
+        { "name": "metal", "configurePreset": "metal", "output": { "outputOnFailure": true } },
+        { "name": "vulkan", "configurePreset": "vulkan", "output": { "outputOnFailure": true } },
+        { "name": "cpu", "configurePreset": "cpu", "output": { "outputOnFailure": true } }
     ]
 }

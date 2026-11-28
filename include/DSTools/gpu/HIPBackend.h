@@ -56,6 +56,8 @@ void hip_launch_kernel(Morphology::ktype  op,
 class HIPBackend : public Backend
 {
 public:
+    const char* name() const override { return "hip"; }
+
     bool available() const override
     {
         int nDevices = 0;

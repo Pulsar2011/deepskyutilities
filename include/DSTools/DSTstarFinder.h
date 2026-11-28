@@ -826,9 +826,9 @@ namespace DST
                     return it->second;
                 }
 
-                /// @brief Return `true` when a real GPU backend (Vulkan/CUDA/HIP) is active.
+                /// @brief Return `true` when a real GPU backend (Metal/Vulkan/CUDA/HIP) is active.
                 /// When `false`, morphological operations run on CPU regardless of image type.
-                bool isGPUEnabled() const { return fbackend_ && fbackend_->available(); }
+                bool isGPUEnabled() const { return fbackend_ && fbackend_->accelerated(); }
 #pragma endregion
 #pragma region -- processing
                 /**

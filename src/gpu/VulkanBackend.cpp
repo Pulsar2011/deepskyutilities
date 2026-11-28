@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <bit>       // std::endian
 #include <cstdlib>   // getenv
 
 // ============================================================
@@ -45,6 +46,26 @@ static std::vector<uint32_t> loadSPIRV(const std::string& path)
             throw std::runtime_error(std::string("Vulkan error at " #expr ": ") \
                                      + std::to_string(static_cast<int>(_r))); \
     } while(0)
+
+// ============================================================
+//  Portability extensions (MoltenVK on macOS)
+//  Names written as literals: VK_KHR_portability_subset is provisional (vulkan_beta.h), and
+//  vulkan_core.h declares VK_KHR_portability_enumeration only since header version 1.3.216.
+// ============================================================
+static constexpr const char*           kPortabilityEnumerationExt = "VK_KHR_portability_enumeration";
+static constexpr const char*           kPortabilitySubsetExt      = "VK_KHR_portability_subset";
+static constexpr VkInstanceCreateFlags kEnumeratePortabilityBit   = 0x00000001;  // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+
+static bool hasExtension(const std::vector<VkExtensionProperties>& exts, const char* name)
+{
+    return std::any_of(exts.begin(), exts.end(),
+                       [name](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+}
+
+// morpho.comp reads the size_t / ptrdiff_t metadata buffers uploaded by GPUContext (kSizes,
+// kCenter, imgSizes) as 64-bit little-endian words and uses their low 32 bits.
+static_assert(sizeof(size_t) == 8 && sizeof(ptrdiff_t) == 8 && std::endian::native == std::endian::little,
+              "VulkanBackend: morpho.comp expects 64-bit little-endian size_t and ptrdiff_t");
 
 namespace DST { namespace GPU {
 
@@ -101,9 +122,28 @@ void VulkanBackend::createInstance()
     appInfo.pApplicationName = "DSTmorph";
     appInfo.apiVersion       = VK_API_VERSION_1_1;
 
+    // MoltenVK is a portability driver: recent loaders enumerate it only when the instance
+    // enables VK_KHR_portability_enumeration and sets the matching flag. Enabled only when the
+    // loader offers it (older loaders list portability drivers without it).
+    uint32_t extCount = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
+    std::vector<VkExtensionProperties> exts(extCount);
+    vkEnumerateInstanceExtensionProperties(nullptr, &extCount, exts.data());
+
+    std::vector<const char*> enabledExt;
+    VkInstanceCreateFlags    flags = 0;
+    if(hasExtension(exts, kPortabilityEnumerationExt))
+    {
+        enabledExt.push_back(kPortabilityEnumerationExt);
+        flags |= kEnumeratePortabilityBit;
+    }
+
     VkInstanceCreateInfo ci{};
-    ci.sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    ci.pApplicationInfo = &appInfo;
+    ci.sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.flags                   = flags;
+    ci.pApplicationInfo        = &appInfo;
+    ci.enabledExtensionCount   = static_cast<uint32_t>(enabledExt.size());
+    ci.ppEnabledExtensionNames = enabledExt.data();
     VK_CHECK(vkCreateInstance(&ci, nullptr, &instance_));
 }
 
@@ -158,10 +198,22 @@ void VulkanBackend::createDevice()
     qci.queueCount       = 1;
     qci.pQueuePriorities = &prio;
 
+    // A device that exposes VK_KHR_portability_subset (MoltenVK) must have it enabled
+    uint32_t extCount = 0;
+    vkEnumerateDeviceExtensionProperties(physDev_, nullptr, &extCount, nullptr);
+    std::vector<VkExtensionProperties> exts(extCount);
+    vkEnumerateDeviceExtensionProperties(physDev_, nullptr, &extCount, exts.data());
+
+    std::vector<const char*> enabledExt;
+    if(hasExtension(exts, kPortabilitySubsetExt))
+        enabledExt.push_back(kPortabilitySubsetExt);
+
     VkDeviceCreateInfo dci{};
-    dci.sType            = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos    = &qci;
+    dci.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount    = 1;
+    dci.pQueueCreateInfos       = &qci;
+    dci.enabledExtensionCount   = static_cast<uint32_t>(enabledExt.size());
+    dci.ppEnabledExtensionNames = enabledExt.data();
     VK_CHECK(vkCreateDevice(physDev_, &dci, nullptr, &device_));
     vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
 }
@@ -363,8 +415,13 @@ DeviceBuffer VulkanBackend::allocate(size_t bytes)
     if(!available_)
         throw std::runtime_error("VulkanBackend::allocate: backend not available");
 
+    // The shader addresses every buffer as 32-bit words and vkCmdFillBuffer clears whole words
+    // only, so the VkBuffer is rounded up to a multiple of 4 bytes: the last, partly used word
+    // of an 8/16-bit image is then addressable and cleared. DeviceBuffer::bytes keeps the request.
+    const size_t vkBytes = std::max<size_t>(4, (bytes + 3) & ~size_t(3));
+
     auto* pair = new VkBufPair();
-    pair->buf  = createBuffer(bytes,
+    pair->buf  = createBuffer(vkBytes,
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT   |
                                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -429,10 +486,11 @@ void VulkanBackend::runKernel(Morphology::ktype  op,
         throw std::runtime_error("VulkanBackend::runKernel: backend not available");
 
     // ------------------------------------------------------------------
-    // 1. Zero-initialise output buffer (required for atomicOr pixel writes)
+    // 1. Zero-initialise output buffer (required for atomicOr pixel writes).
+    //    VK_WHOLE_SIZE covers the whole VkBuffer, rounded up to 32-bit words by allocate().
     // ------------------------------------------------------------------
     auto* outPair = static_cast<VkBufPair*>(out.ptr);
-    fillBuffer(outPair->buf, 0, out.bytes, 0u);
+    fillBuffer(outPair->buf, 0, VK_WHOLE_SIZE, 0u);
 
     // ------------------------------------------------------------------
     // 2. Create descriptor pool for this dispatch
