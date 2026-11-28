@@ -51,6 +51,7 @@ public:
     VulkanBackend(const VulkanBackend&)            = delete;
     VulkanBackend& operator=(const VulkanBackend&) = delete;
 
+    const char* name() const override { return "vulkan"; }
     bool available() const override;
 
     // ------------------------------------------------------------------

@@ -11,6 +11,9 @@ find_dependency(DSTmath @DSTmath_MIN_VERSION@ HINTS "${_DSTools_PREFIX}")
 find_dependency(DSTfits @DSTfits_MIN_VERSION@ HINTS "${_DSTools_PREFIX}")
 find_dependency(DSTdisplay @DSTdisplay_MIN_VERSION@ HINTS "${_DSTools_PREFIX}")
 
+# GPU backend libDSTools was built with: "metal", "vulkan" or "cpu" (none)
+set(DSTools_GPU_BACKEND "@DST_GPU_BACKEND_NAME@")
+
 set(DSTools_QT_LIBS "@QT_LIBS@")
 if(DSTools_QT_LIBS)
     find_dependency(Qt6 COMPONENTS Widgets Core Gui PrintSupport Concurrent)

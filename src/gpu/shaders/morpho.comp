@@ -11,7 +11,7 @@
 //
 // ktype enum values (matching DSTmorpho.h):
 //   MIN=0 MAX=1 MEAN=2 MEDIAN=3 SUM=4 RMS=5 RMSE=6
-//   DILATE=7 ERODE=8 CORRELATE=13 nCORRELATE=14
+//   DILATE=7 ERODE=8 CORRELATE=13 nCORRELATE=14 wMEDIAN=15
 //
 // PixelType enum values (matching Backend.h):
 //   UInt8=0 Int8=1 UInt16=2 Int16=3 UInt32=4 Int32=5 Float32=6
@@ -19,7 +19,6 @@
 // Licensed under PolyForm Noncommercial 1.0.0
 
 #version 450
-#extension GL_KHR_shader_subgroup_basic : enable
 
 layout(local_size_x = 256) in;
 
@@ -40,15 +39,17 @@ layout(push_constant) uniform PC {
 // ============================================================
 //  Shader storage buffers
 //  All pixel data buffers are raw bytes packed as uint32.
-//  kSizes, imgSizes: uint; kCenter: int (signed offsets).
+//  Kernel weights: float32 kept as raw bits (uint), so the NaN/Inf tests stay integer.
+//  kSizes, imgSizes (size_t) and kCenter (ptrdiff_t) are uploaded by GPUContext as 64-bit
+//  words: one uvec2/ivec2 per value, .x = low 32 bits (little-endian host).
 // ============================================================
-layout(std430, set = 0, binding = 0) readonly  buffer InBuf     { uint data[]; } inBuf;
-layout(std430, set = 0, binding = 1) readonly  buffer MaskBuf   { uint data[]; } maskBuf;
-layout(std430, set = 0, binding = 2)           buffer OutBuf    { uint data[]; } outBuf;
-layout(std430, set = 0, binding = 3) readonly  buffer KwBuf     { float kw[];  } kwBuf;
-layout(std430, set = 0, binding = 4) readonly  buffer KsBuf     { uint ks[];   } ksBuf;  // kSizes[kDim]
-layout(std430, set = 0, binding = 5) readonly  buffer KcBuf     { int  kc[];   } kcBuf;  // kCenter[kDim]
-layout(std430, set = 0, binding = 6) readonly  buffer IsBuf     { uint is_[];  } isBuf;  // imgSizes[imgDim]
+layout(std430, set = 0, binding = 0) readonly  buffer InBuf     { uint  data[]; } inBuf;
+layout(std430, set = 0, binding = 1) readonly  buffer MaskBuf   { uint  data[]; } maskBuf;
+layout(std430, set = 0, binding = 2)           buffer OutBuf    { uint  data[]; } outBuf;
+layout(std430, set = 0, binding = 3) readonly  buffer KwBuf     { uint  kw[];   } kwBuf;  // float32 bits
+layout(std430, set = 0, binding = 4) readonly  buffer KsBuf     { uvec2 ks[];   } ksBuf;  // kSizes[kDim]     (size_t)
+layout(std430, set = 0, binding = 5) readonly  buffer KcBuf     { ivec2 kc[];   } kcBuf;  // kCenter[kDim]    (ptrdiff_t)
+layout(std430, set = 0, binding = 6) readonly  buffer IsBuf     { uvec2 is_[];  } isBuf;  // imgSizes[imgDim] (size_t)
 
 // ============================================================
 //  Constants matching DSTmorph_ops.h
@@ -68,6 +69,7 @@ const int OP_DILATE    = 7;
 const int OP_ERODE     = 8;
 const int OP_CORRELATE = 13;
 const int OP_nCORRELATE= 14;
+const int OP_wMEDIAN   = 15;
 
 // PixelType values
 const int PT_UINT8  = 0;
@@ -138,6 +140,27 @@ bool readMask(uint idx)
     return ((maskBuf.data[idx / 4u] >> shift) & 0xFFu) != 0u;
 }
 
+// IEEE-754 class tests on raw float32 bits. Integer operations only: a NaN test written as
+// x != x (or isnan) may be folded away, because Vulkan lets drivers assume floats are never
+// NaN/Inf and MoltenVK compiles the Metal shader with fast-math by default.
+bool bitsIsNaN (uint b) { return (b & 0x7FFFFFFFu) >  0x7F800000u; }
+bool bitsIsInf (uint b) { return (b & 0x7FFFFFFFu) == 0x7F800000u; }
+bool bitsIsZero(uint b) { return (b & 0x7FFFFFFFu) == 0u; }
+
+// True when the IEEE-754 product of the floats with bits a and b is NaN (NaN operand, or 0 × Inf)
+bool productIsNaN(uint a, uint b)
+{
+    return bitsIsNaN(a) || bitsIsNaN(b)
+        || (bitsIsInf(a) && bitsIsZero(b)) || (bitsIsZero(a) && bitsIsInf(b));
+}
+
+// float32 bits of input pixel idx: the stored word for float images; for integer images
+// the bits of the converted value, which is always finite
+uint pixelBits(uint idx)
+{
+    return (pc.pixelType == PT_FLOAT32) ? inBuf.data[idx] : floatBitsToUint(readPixelIn(idx));
+}
+
 void writePixel(uint idx, float val)
 {
     int pt = pc.pixelType;
@@ -192,8 +215,8 @@ void decodePixelCoords(uint k, out uint coords[MAX_KDIM])
     for(uint i = 0u; i < pc.imgDim; ++i)
     {
         uint stride = 1u;
-        for(uint l = 0u; l < i; ++l) stride *= isBuf.is_[l];
-        coords[i] = (k / stride) % isBuf.is_[i];
+        for(uint l = 0u; l < i; ++l) stride *= isBuf.is_[l].x;
+        coords[i] = (k / stride) % isBuf.is_[i].x;
     }
 }
 
@@ -204,7 +227,7 @@ uint computeFlatIndex(in uint coords[MAX_KDIM])
     for(uint naxe = 0u; naxe < pc.imgDim; ++naxe)
     {
         uint arg = coords[naxe];
-        for(uint iX = 0u; iX < naxe; ++iX) arg *= isBuf.is_[iX];
+        for(uint iX = 0u; iX < naxe; ++iX) arg *= isBuf.is_[iX].x;
         index += arg;
     }
     return index;
@@ -216,8 +239,8 @@ void decodeKernelIdxAsc(uint kj, out uint kIdx[MAX_KDIM])
     uint rem = kj;
     for(uint a = 0u; a < pc.kDim; ++a)
     {
-        kIdx[a] = rem % ksBuf.ks[a];
-        rem /= ksBuf.ks[a];
+        kIdx[a] = rem % ksBuf.ks[a].x;
+        rem /= ksBuf.ks[a].x;
     }
 }
 
@@ -228,8 +251,8 @@ void decodeKernelIdxDesc(uint kj, out uint kIdx[MAX_KDIM])
     // Fill in reverse axis order so that axis kDim-1 is fastest-varying
     for(int a = int(pc.kDim) - 1; a >= 0; --a)
     {
-        kIdx[uint(a)] = rem % ksBuf.ks[uint(a)];
-        rem /= ksBuf.ks[uint(a)];
+        kIdx[uint(a)] = rem % ksBuf.ks[uint(a)].x;
+        rem /= ksBuf.ks[uint(a)].x;
     }
 }
 
@@ -251,8 +274,8 @@ bool neighborIndex(in uint pxCoords[MAX_KDIM],
         else
         {
             uint kAxis = d - kOffset;
-            int  coord = int(pxCoords[d]) + int(kIdx[kAxis]) - kcBuf.kc[kAxis];
-            if(coord < 0 || coord >= int(isBuf.is_[d])) return false;
+            int  coord = int(pxCoords[d]) + int(kIdx[kAxis]) - kcBuf.kc[kAxis].x;
+            if(coord < 0 || coord >= int(isBuf.is_[d].x)) return false;
             tgtCoords[d] = uint(coord);
         }
     }
@@ -295,7 +318,7 @@ float pixelDilation(uint pixelIdx)
 
     for(uint kj = 0u; kj < pc.kSize; ++kj)
     {
-        if(!(kwBuf.kw[kj] > 0.0)) continue;
+        if(!(uintBitsToFloat(kwBuf.kw[kj]) > 0.0)) continue;
 
         uint kIdx[MAX_KDIM];
         decodeKernelIdxAsc(kj, kIdx);
@@ -322,7 +345,7 @@ float pixelErosion(uint pixelIdx)
 
     for(uint kj = 0u; kj < pc.kSize; ++kj)
     {
-        if(!(kwBuf.kw[kj] > 0.0)) continue;
+        if(!(uintBitsToFloat(kwBuf.kw[kj]) > 0.0)) continue;
 
         uint kIdx[MAX_KDIM];
         decodeKernelIdxDesc(kj, kIdx);
@@ -339,46 +362,35 @@ float pixelErosion(uint pixelIdx)
 }
 
 // --- CORRELATE (ascending decode, weighted sum, optional normalisation) ---
+// Same rules as pixel_correlate in DSTmorph_ops.h: null weights, OOB and masked pixels are
+// skipped; a NaN pixel is not filtered and propagates to the result, as on the CPU.
 float pixelCorrelate(uint pixelIdx, bool norm)
 {
     uint pxCoords[MAX_KDIM];
     decodePixelCoords(pixelIdx, pxCoords);
 
-    float vsum   = 0.0;
-    float wsum   = 0.0;
-    bool  found  = false;
+    float acc  = 0.0;
+    float wsum = 0.0;
 
     for(uint kj = 0u; kj < pc.kSize; ++kj)
     {
-        float w = kwBuf.kw[kj];
+        uint wb = kwBuf.kw[kj];
+        if(bitsIsZero(wb)) continue;   // adds nothing to acc nor to wsum
 
         uint kIdx[MAX_KDIM];
         decodeKernelIdxAsc(kj, kIdx);
 
         uint tgtIndex;
-        if(!neighborIndex(pxCoords, kIdx, tgtIndex))
-        {
-            // OOB → zero-padding: 0 * w = 0, contributes nothing
-            continue;
-        }
+        if(!neighborIndex(pxCoords, kIdx, tgtIndex)) continue;   // OOB
+        if(readMask(tgtIndex)) continue;                        // masked
 
-        float ttmp;
-        if(readMask(tgtIndex))
-            ttmp = (0.0 / 0.0) * w;  // NaN — filtered below
-        else
-            ttmp = readPixelInAt(tgtIndex) * w;
-
-        // NaN check (ttmp != ttmp for NaN)
-        if(ttmp == ttmp)
-        {
-            vsum  += ttmp;
-            wsum  += abs(w);
-            found  = true;
-        }
+        float w = uintBitsToFloat(wb);
+        acc += readPixelInAt(tgtIndex) * w;
+        if(norm && !bitsIsNaN(wb)) wsum += abs(w);              // NaN guard on kernel weight
     }
 
-    if(!found) return 0.0;
-    return norm ? (wsum > 0.0 ? vsum / wsum : 0.0) : vsum;
+    if(norm && wsum != 0.0) acc /= wsum;
+    return acc;
 }
 
 // --- FOLD (MIN/MAX/MEAN/MEDIAN/SUM/RMS/RMSE) ---
@@ -398,7 +410,8 @@ float pixelFold(uint pixelIdx)
 
     for(uint kj = 0u; kj < pc.kSize; ++kj)
     {
-        float w = kwBuf.kw[kj];
+        uint  wb = kwBuf.kw[kj];
+        float w  = uintBitsToFloat(wb);
 
         uint kIdx[MAX_KDIM];
         decodeKernelIdxAsc(kj, kIdx);
@@ -406,22 +419,34 @@ float pixelFold(uint pixelIdx)
         uint tgtIndex;
         float ttmp;
 
+        // wMEDIAN (as pixel_fold): raw values of the in-bounds, unmasked pixels with weight > 0
+        if(pc.op == OP_wMEDIAN)
+        {
+            if(!(w > 0.0)) continue;
+            if(!neighborIndex(pxCoords, kIdx, tgtIndex)) continue;
+            if(readMask(tgtIndex)) continue;
+            if(count < MAX_KERNEL_SIZE)
+                median_buf[count++] = readPixelInAt(tgtIndex);
+            found = true;
+            continue;
+        }
+
+        // A sample whose product is NaN on the CPU is skipped (NaN filter of pixel_fold)
         if(!neighborIndex(pxCoords, kIdx, tgtIndex))
         {
             // OOB → zero-padding: contribute 0 * w
+            if(productIsNaN(0u, wb)) continue;
             ttmp = 0.0 * w;
         }
         else if(readMask(tgtIndex))
         {
-            ttmp = (0.0 / 0.0) * w;  // NaN
+            continue;   // masked: NaN * w on the CPU, always skipped
         }
         else
         {
+            if(productIsNaN(pixelBits(tgtIndex), wb)) continue;   // NaN pixel, or 0 × Inf
             ttmp = readPixelInAt(tgtIndex) * w;
         }
-
-        // NaN filter
-        if(ttmp != ttmp) continue;
 
         if(pc.op == OP_MIN)
         {
@@ -472,7 +497,7 @@ float pixelFold(uint pixelIdx)
         float m  = acc1 / float(count);
         return sqrt(acc2 - float(count) * m * m);
     }
-    if(pc.op == OP_MEDIAN)
+    if(pc.op == OP_MEDIAN || pc.op == OP_wMEDIAN)
     {
         if(count == 0u) return 0.0;
         sortSmall(median_buf, count);

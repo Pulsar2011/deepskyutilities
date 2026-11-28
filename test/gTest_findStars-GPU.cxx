@@ -17,8 +17,10 @@
 //    • The MorphoPipeline tests replicate the exact fBS/fBM/fBE operations
 //      used inside _findStarsMorpho with float kernels via GPU dispatch and
 //      compare GPU vs CPU — this is where GPU code bugs would be caught.
-//    • Tests are backend-agnostic: they pass whether Vulkan, CUDA, HIP, or
-//      the CPUBackend is active (the CPU backend is always available).
+//    • Tests are backend-agnostic, but Backend::create() must return the backend
+//      DSTools is built with (DST_GPU_BACKEND_NAME: "metal", "vulkan" or "cpu"), or
+//      the CPUBackend when DST_BACKEND=cpu is set: a GPU build that silently falls
+//      back to the CPU fails instead of comparing the CPU with itself.
 //
 //  Licensed under PolyForm Noncommercial 1.0.0
 
@@ -37,12 +39,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
+#include <algorithm>
 
 #include "test_utils.h"
 
@@ -93,6 +99,21 @@ double maxAbsDiff(const std::shared_ptr<FITScube>& a,
     return mx;
 }
 
+#ifndef DST_GPU_BACKEND_NAME
+#  define DST_GPU_BACKEND_NAME "cpu"
+#endif
+
+/// The backend Backend::create() returned must be the one DSTools is built with, or the CPU one
+/// when DST_BACKEND=cpu (same rule as the factory).
+void expectCompiledBackend(const DST::GPU::Backend& b)
+{
+    const char* forced   = std::getenv("DST_BACKEND");
+    const char* expected = (forced && std::strcmp(forced, "cpu") == 0) ? "cpu" : DST_GPU_BACKEND_NAME;
+    EXPECT_STREQ(b.name(), expected)
+        << "Backend::create() did not return the backend DSTools is built with: "
+           "the GPU could not be initialised, and the GPU vs CPU comparisons would compare the CPU with itself";
+}
+
 // ============================================================
 //  Backend availability
 // ============================================================
@@ -101,7 +122,9 @@ TEST(GPUBackendTest, CreateSucceeds)
 {
     auto backend = DST::GPU::Backend::create();
     ASSERT_NE(backend, nullptr);
-    std::cout << "Backend available: " << (backend->available() ? "YES (GPU)" : "NO (CPU fallback)") << std::endl;
+    std::cout << "Backend: " << backend->name()
+              << (backend->accelerated() ? " (GPU path)" : " (CPU path)") << std::endl;
+    expectCompiledBackend(*backend);
 }
 
 TEST(GPUBackendTest, EligibilityConstraints)
@@ -130,6 +153,7 @@ protected:
     {
         std::filesystem::create_directories("./build/test_output");
         backend_ = DST::GPU::Backend::create();
+        expectCompiledBackend(*backend_);
 
         std::vector<DST::Stars> catalog;
         auto dbl = TestUtils::generateStarField(catalog,
@@ -286,6 +310,7 @@ TEST_F(GPUMorphoTest, IdentityKernel_Float)
 TEST(GPUPerfTest, Dilation_Float_512x512_7x7)
 {
     auto backend = DST::GPU::Backend::create();
+    expectCompiledBackend(*backend);
     std::vector<DST::Stars> catalog;
     auto dbl = TestUtils::generateStarField(catalog, 512, 512, 50, 1.5, 50.0, 1000.0, 5.0, 3.0, 99);
     auto img  = toType<float>(dbl);
@@ -310,6 +335,7 @@ TEST(GPUPerfTest, Dilation_Float_512x512_7x7)
 TEST(GPUPerfTest, Dilation_Float_2040x2040_7x7)
 {
     auto backend = DST::GPU::Backend::create();
+    expectCompiledBackend(*backend);
     std::vector<DST::Stars> catalog;
     auto dbl = TestUtils::generateStarField(catalog, 2040, 2040, 50, 1.5, 50.0, 1000.0, 5.0, 3.0, 99);
     auto img  = toType<float>(dbl);
@@ -329,6 +355,72 @@ TEST(GPUPerfTest, Dilation_Float_2040x2040_7x7)
     double diff = maxAbsDiff(gpu, cpu);
     std::cout << "  max|GPU-CPU|=" << diff << std::endl;
     EXPECT_LE(diff, 1.0);
+}
+
+// ============================================================
+//  Benchmark (opt-in: DST_BENCH=1): GPU backend vs multi-threaded CPU
+//  1024² and 4096² images, float and uint16, 3×3 / 5×5 / 15×15 kernels, normalised
+//  correlation, dilation and median. Prints a Markdown table (README "GPU Support").
+//  The GPU time is measured after one warm-up run and includes upload and download;
+//  the CPU runs on std::thread::hardware_concurrency() threads.
+// ============================================================
+
+template<typename T>
+void benchCase(DST::GPU::Backend& backend, const std::shared_ptr<FITSimg<T>>& img, const char* typeName,
+               size_t side, size_t ks, Morphology::ktype op, const char* opName, size_t nThreads)
+{
+    const Morphology::kernel<float> k(std::valarray<float>(1.0f, ks * ks), {ks, ks}, op);
+
+    using clock = std::chrono::steady_clock;
+    Morphology::GPU::folding<float, T>(img, k, backend, nThreads);            // warm-up (pipelines)
+    const auto t0 = clock::now();
+    auto gpu = Morphology::GPU::folding<float, T>(img, k, backend, nThreads);
+    const auto t1 = clock::now();
+    auto cpu = Morphology::folding<float, T>(img, k, nThreads);
+    const auto t2 = clock::now();
+
+    const double msGPU = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double msCPU = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    std::cout << "| " << side << "² | " << typeName << " | " << ks << "×" << ks << " | " << opName
+              << " | " << msGPU << " | " << msCPU << " | " << (msGPU > 0.0 ? msCPU / msGPU : 0.0)
+              << " | " << maxAbsDiff(gpu, cpu) << " |" << std::endl;
+}
+
+TEST(GPUPerfTest, Benchmark)
+{
+    if(!std::getenv("DST_BENCH"))
+        GTEST_SKIP() << "Set DST_BENCH=1 to run the benchmark";
+
+    auto backend = DST::GPU::Backend::create();
+    expectCompiledBackend(*backend);
+    const size_t nThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
+
+    std::cout << "\nBackend: " << backend->name() << ", CPU threads: " << nThreads << "\n\n"
+              << "| Image | Type | Kernel | Operation | GPU (ms) | CPU (ms) | CPU/GPU | max abs diff |\n"
+              << "|---|---|---|---|---|---|---|---|" << std::endl;
+
+    for(size_t side : {size_t(1024), size_t(4096)})
+    {
+        std::vector<DST::Stars> catalog;
+        auto dbl = TestUtils::generateStarField(catalog, side, side, 200, 1.5, 50.0, 5000.0, 100.0, 10.0, 2024);
+        auto f32 = toType<float>(dbl);
+        auto u16 = toType<uint16_t>(dbl);
+        dbl.reset();
+
+        for(size_t ks : {size_t(3), size_t(5), size_t(15)})
+        {
+            benchCase<float>   (*backend, f32, "float",  side, ks, Morphology::ktype::nCORRELATE, "correlate", nThreads);
+            benchCase<uint16_t>(*backend, u16, "uint16", side, ks, Morphology::ktype::nCORRELATE, "correlate", nThreads);
+            benchCase<float>   (*backend, f32, "float",  side, ks, Morphology::ktype::DILATE,     "dilate",    nThreads);
+            benchCase<uint16_t>(*backend, u16, "uint16", side, ks, Morphology::ktype::DILATE,     "dilate",    nThreads);
+            // A 15×15 median on 4096² takes minutes on the CPU: left out
+            if(!(ks == 15 && side == 4096))
+            {
+                benchCase<float>   (*backend, f32, "float",  side, ks, Morphology::ktype::MEDIAN, "median", nThreads);
+                benchCase<uint16_t>(*backend, u16, "uint16", side, ks, Morphology::ktype::MEDIAN, "median", nThreads);
+            }
+        }
+    }
 }
 
 
@@ -352,6 +444,7 @@ protected:
     {
         std::filesystem::create_directories("./build/test_output");
         backend_ = DST::GPU::Backend::create();
+        expectCompiledBackend(*backend_);
 
         std::vector<DST::Stars> catalog;
         auto dbl = TestUtils::generateStarField(catalog,
@@ -786,6 +879,7 @@ TEST(StarFinderGPUTest, NoiseChisel_FloatGPU_vs_DoubleCPU_CountsClose)
 TEST(StarFinderGPUTest, NoiseChisel_GaussConvolve_GPUvsCPU)
 {
     auto backend = DST::GPU::Backend::create();
+    expectCompiledBackend(*backend);
 
     std::vector<DST::Stars> catalog;
     auto dbl = TestUtils::generateStarField(catalog, 256, 256, 20, 1.5, 50.0, 800.0, 20.0, 5.0, 55);

@@ -55,6 +55,7 @@ public:
                         Backend* perNodeBackend    = nullptr);
     ~MPIBackend() override = default;
 
+    const char* name() const override { return "mpi"; }
     bool available() const override;
 
     // ------------------------------------------------------------------

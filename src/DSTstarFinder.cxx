@@ -1499,7 +1499,7 @@ namespace DST
                 throw FITSexception(BAD_DIMEN,"DST","starFinder::_findStarsMorpho","Input FITScube must be 2D.["+std::to_string(__LINE__)+"]");
 
             // Apply morphological opening to enhance star-like features
-            const bool gpuOk = fbackend_->available() && isGPUEligible(img);
+            const bool gpuOk = fbackend_->accelerated() && isGPUEligible(img);
 
             std::shared_ptr<FITScube> iK, iN, iS;
 
@@ -1863,7 +1863,7 @@ namespace DST
 
             const size_t W    = img->Size(1);
             const size_t H    = img->Size(2);
-            const bool   gpuOk = fbackend_->available() && isGPUEligible(img);
+            const bool   gpuOk = fbackend_->accelerated() && isGPUEligible(img);
 
             // ------------------------------------------------------------------
             // Inner lambda: runs detection steps 1-6 (convolve → binarise →

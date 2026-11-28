@@ -15,6 +15,11 @@
 //    • Only <cstddef>, <limits>, <cmath> in scope.
 //    • All functions marked DST_HOST_DEVICE so nvcc/hipcc compile them for device.
 //    • C++17 compatible (no C++20/23 features).
+//    • Also compiled as Metal Shading Language (MetalBackend embeds this file in its MSL
+//      source, see cmake/EmbedMSL.cmake): pointer parameters carry DST_DEV / DST_THREAD,
+//      which name the MSL address spaces and are empty for every other compiler.
+//      MSL has no double: the RMS/RMSE square root uses wide_t (double on the host,
+//      float in MSL) and limits<U> stands for std::numeric_limits<U> (U = float in MSL).
 //    • Index helpers replicate FITScube::PixelCoordinates / PixelIndex exactly.
 //    • Kernel decode direction matches the original DSTmorpho.h per operation:
 //        dilation / folding / correlate → ascending (axis 0 fastest, forward loop)
@@ -23,12 +28,20 @@
 #ifndef __DST_morph_ops__
 #define __DST_morph_ops__
 
-#include <cstddef>    // size_t, ptrdiff_t
-#include <limits>     // std::numeric_limits
-#include <cmath>      // std::sqrt
+#if defined(__METAL_VERSION__)
+#  include <metal_stdlib>
+#else
+#  include <cstddef>    // size_t, ptrdiff_t
+#  include <limits>     // std::numeric_limits
+#  include <cmath>      // std::sqrt
+#endif
 
 // ---------------------------------------------------------------------------
-// GPU portability macro
+// GPU portability macros
+//   DST_HOST_DEVICE  CUDA/HIP function qualifier (empty elsewhere, MSL included)
+//   DST_DEV          MSL address space of the image, mask, weight and geometry buffers
+//   DST_THREAD       MSL address space of the per-thread local arrays
+//   DST_CONSTANT     storage of the namespace-scope constants (MSL: constant)
 // ---------------------------------------------------------------------------
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #  define DST_HOST_DEVICE __host__ __device__
@@ -36,19 +49,49 @@
 #  define DST_HOST_DEVICE
 #endif
 
+#if defined(__METAL_VERSION__)
+#  define DST_DEV      device
+#  define DST_THREAD   thread
+#  define DST_CONSTANT constant
+#else
+#  define DST_DEV
+#  define DST_THREAD
+#  define DST_CONSTANT static
+#endif
+
 namespace DST { namespace Morphology { namespace ops {
+
+// ---------------------------------------------------------------------------
+// Numeric helpers: std:: on the host, their float equivalent in MSL (no double,
+// no std::numeric_limits there; the GPU computation type U is always float).
+// ---------------------------------------------------------------------------
+#if defined(__METAL_VERSION__)
+template<typename U> struct limits;
+template<> struct limits<float>
+{
+    static float lowest()    { return -FLT_MAX; }
+    static float max()       { return  FLT_MAX; }
+    static float quiet_NaN() { return  NAN;     }
+};
+using wide_t = float;
+inline float dst_sqrt(float x) { return metal::sqrt(x); }
+#else
+template<typename U> using limits = std::numeric_limits<U>;
+using wide_t = double;
+DST_HOST_DEVICE inline double dst_sqrt(double x) { return std::sqrt(x); }
+#endif
 
 // ---------------------------------------------------------------------------
 // Compile-time limits
 // ---------------------------------------------------------------------------
 
 /// Maximum image / kernel dimensionality supported via stack arrays.
-static constexpr size_t MAX_KDIM = 8;
+DST_CONSTANT constexpr size_t MAX_KDIM = 8;
 
 /// Maximum total kernel elements for MEDIAN stack buffer.
 /// Covers up to a ~22×22 kernel (512 elements, 2 KB per GPU thread).
 /// Kernels exceeding this limit with MEDIAN fall back to the CPU path.
-static constexpr size_t MAX_KERNEL_SIZE = 512;
+DST_CONSTANT constexpr size_t MAX_KERNEL_SIZE = 512;
 
 // ---------------------------------------------------------------------------
 // fold_op: integer encoding of folding operations.
@@ -77,8 +120,8 @@ enum class fold_op : int
 /// where stride_i = product(imgSizes[0..i-1]).  Axis 0 is fastest varying.
 DST_HOST_DEVICE inline
 void decode_pixel_coords(size_t k,
-                         const size_t* imgSizes, size_t imgDim,
-                         size_t* coords)
+                         DST_DEV const size_t* imgSizes, size_t imgDim,
+                         DST_THREAD size_t* coords)
 {
     for(size_t i = 0; i < imgDim; ++i)
     {
@@ -92,8 +135,8 @@ void decode_pixel_coords(size_t k,
 /// Matches FITScube::PixelIndex(iPx): index = sum_i( coords[i] * stride_i )
 /// where stride_i = product(imgSizes[0..i-1]).
 DST_HOST_DEVICE inline
-size_t compute_flat_index(const size_t* coords,
-                          const size_t* imgSizes, size_t imgDim)
+size_t compute_flat_index(DST_THREAD const size_t* coords,
+                          DST_DEV const size_t* imgSizes, size_t imgDim)
 {
     size_t index = 0;
     for(size_t naxe = 0; naxe < imgDim; ++naxe)
@@ -109,8 +152,8 @@ size_t compute_flat_index(const size_t* coords,
 /// Used by dilation, folding, correlate — matches those functions in DSTmorpho.h.
 DST_HOST_DEVICE inline
 void decode_kernel_idx_asc(size_t kj,
-                            const size_t* kSizes, size_t kDim,
-                            size_t* kIdx)
+                            DST_DEV const size_t* kSizes, size_t kDim,
+                            DST_THREAD size_t* kIdx)
 {
     size_t rem = kj;
     for(size_t ka = 0; ka < kDim; ++ka)
@@ -124,8 +167,8 @@ void decode_kernel_idx_asc(size_t kj,
 /// Used by erosion — preserves the original erosion traversal order in DSTmorpho.h.
 DST_HOST_DEVICE inline
 void decode_kernel_idx_desc(size_t kj,
-                             const size_t* kSizes, size_t kDim,
-                             size_t* kIdx)
+                             DST_DEV const size_t* kSizes, size_t kDim,
+                             DST_THREAD size_t* kIdx)
 {
     size_t rem = kj;
     for(ptrdiff_t ka = static_cast<ptrdiff_t>(kDim) - 1; ka >= 0; --ka)
@@ -148,11 +191,11 @@ void decode_kernel_idx_desc(size_t kj,
 /// Returns true and sets *tgtIndex_out if the neighbor is in bounds.
 /// Returns false (out of bounds) otherwise.
 DST_HOST_DEVICE inline
-bool neighbor_index(const size_t* pxCoords,
-                    const size_t* kIdx,
-                    const ptrdiff_t* kCenter,
-                    const size_t* imgSizes, size_t imgDim, size_t kDim,
-                    size_t* tgtIndex_out)
+bool neighbor_index(DST_THREAD const size_t* pxCoords,
+                    DST_THREAD const size_t* kIdx,
+                    DST_DEV const ptrdiff_t* kCenter,
+                    DST_DEV const size_t* imgSizes, size_t imgDim, size_t kDim,
+                    DST_THREAD size_t* tgtIndex_out)
 {
     const size_t kAxis0 = imgDim - kDim;
 
@@ -181,7 +224,7 @@ bool neighbor_index(const size_t* pxCoords,
 // ---------------------------------------------------------------------------
 template<typename T>
 DST_HOST_DEVICE inline
-void sort_small(T* arr, size_t n)
+void sort_small(DST_THREAD T* arr, size_t n)
 {
     for(size_t i = 1; i < n; ++i)
     {
@@ -208,21 +251,21 @@ void sort_small(T* arr, size_t n)
 /// \tparam K  Input image pixel type
 template<typename U, typename K>
 DST_HOST_DEVICE
-U pixel_dilation(const K*         in_data,
-                 const bool*      mask,
-                 const U*         kernelWeights,
-                 const size_t*    kSizes,
-                 size_t           kDim,
-                 size_t           kSize,
-                 const ptrdiff_t* kCenter,
-                 const size_t*    imgSizes,
+U pixel_dilation(DST_DEV const K*         in_data,
+                 DST_DEV const bool*      mask,
+                 DST_DEV const U*         kernelWeights,
+                 DST_DEV const size_t*    kSizes,
+                 size_t                   kDim,
+                 size_t                   kSize,
+                 DST_DEV const ptrdiff_t* kCenter,
+                 DST_DEV const size_t*    imgSizes,
                  size_t           imgDim,
                  size_t           pixelIdx)
 {
     size_t pxCoords[MAX_KDIM];
     decode_pixel_coords(pixelIdx, imgSizes, imgDim, pxCoords);
 
-    U    result = std::numeric_limits<U>::lowest();
+    U    result = limits<U>::lowest();
     bool found  = false;
 
     for(size_t kj = 0; kj < kSize; ++kj)
@@ -257,21 +300,21 @@ U pixel_dilation(const K*         in_data,
 /// \tparam K  Input image pixel type
 template<typename U, typename K>
 DST_HOST_DEVICE
-U pixel_erosion(const K*         in_data,
-                const bool*      mask,
-                const U*         kernelWeights,
-                const size_t*    kSizes,
-                size_t           kDim,
-                size_t           kSize,
-                const ptrdiff_t* kCenter,
-                const size_t*    imgSizes,
+U pixel_erosion(DST_DEV const K*         in_data,
+                DST_DEV const bool*      mask,
+                DST_DEV const U*         kernelWeights,
+                DST_DEV const size_t*    kSizes,
+                size_t                   kDim,
+                size_t                   kSize,
+                DST_DEV const ptrdiff_t* kCenter,
+                DST_DEV const size_t*    imgSizes,
                 size_t           imgDim,
                 size_t           pixelIdx)
 {
     size_t pxCoords[MAX_KDIM];
     decode_pixel_coords(pixelIdx, imgSizes, imgDim, pxCoords);
 
-    U    result = std::numeric_limits<U>::max();
+    U    result = limits<U>::max();
     bool found  = false;
 
     for(size_t kj = 0; kj < kSize; ++kj)
@@ -307,14 +350,14 @@ U pixel_erosion(const K*         in_data,
 /// \tparam K  Input image pixel type
 template<typename U, typename K>
 DST_HOST_DEVICE
-U pixel_correlate(const K*         in_data,
-                  const bool*      mask,
-                  const U*         kernelWeights,
-                  const size_t*    kSizes,
-                  size_t           kDim,
-                  size_t           kSize,
-                  const ptrdiff_t* kCenter,
-                  const size_t*    imgSizes,
+U pixel_correlate(DST_DEV const K*         in_data,
+                  DST_DEV const bool*      mask,
+                  DST_DEV const U*         kernelWeights,
+                  DST_DEV const size_t*    kSizes,
+                  size_t                   kDim,
+                  size_t                   kSize,
+                  DST_DEV const ptrdiff_t* kCenter,
+                  DST_DEV const size_t*    imgSizes,
                   size_t           imgDim,
                   size_t           pixelIdx,
                   bool             normalize)
@@ -372,14 +415,14 @@ U pixel_correlate(const K*         in_data,
 /// \tparam K  Input image pixel type
 template<typename U, typename K>
 DST_HOST_DEVICE
-U pixel_fold(const K*         in_data,
-             const bool*      mask,
-             const U*         kernelWeights,
-             const size_t*    kSizes,
-             size_t           kDim,
-             size_t           kSize,
-             const ptrdiff_t* kCenter,
-             const size_t*    imgSizes,
+U pixel_fold(DST_DEV const K*         in_data,
+             DST_DEV const bool*      mask,
+             DST_DEV const U*         kernelWeights,
+             DST_DEV const size_t*    kSizes,
+             size_t                   kDim,
+             size_t                   kSize,
+             DST_DEV const ptrdiff_t* kCenter,
+             DST_DEV const size_t*    imgSizes,
              size_t           imgDim,
              size_t           pixelIdx,
              fold_op          op)
@@ -390,8 +433,8 @@ U pixel_fold(const K*         in_data,
     // Running accumulators
     U      vsum   = U(0);
     U      vsumsq = U(0);
-    U      vmin   = std::numeric_limits<U>::max();
-    U      vmax   = std::numeric_limits<U>::lowest();
+    U      vmin   = limits<U>::max();
+    U      vmax   = limits<U>::lowest();
     size_t count  = 0;
 
     // MEDIAN stack buffer (only populated when op == MEDIAN)
@@ -439,7 +482,7 @@ U pixel_fold(const K*         in_data,
             // Masked: tmp[kj] = quiet_NaN()  →  ttmp[kj] = NaN*w = NaN (floats)
             // For integer U quiet_NaN() == 0, so masked pixels contribute 0
             // (same behaviour as the original code).
-            ttmp_val = std::numeric_limits<U>::quiet_NaN() * w;
+            ttmp_val = limits<U>::quiet_NaN() * w;
         }
         else
         {
@@ -472,15 +515,15 @@ U pixel_fold(const K*         in_data,
 
         case fold_op::RMS:
             return static_cast<U>(
-                std::sqrt(static_cast<double>(vsumsq) /
-                          static_cast<double>(count)));
+                dst_sqrt(static_cast<wide_t>(vsumsq) /
+                         static_cast<wide_t>(count)));
 
         case fold_op::RMSE:
         {
             // Original: sumsq = sum(v_i^2 - mean^2), sqrt(sumsq)
             const U mean = vsum / static_cast<U>(count);
             const U sumsq = vsumsq - static_cast<U>(count) * mean * mean;
-            return static_cast<U>(std::sqrt(static_cast<double>(sumsq)));
+            return static_cast<U>(dst_sqrt(static_cast<wide_t>(sumsq)));
         }
 
         case fold_op::MEDIAN:

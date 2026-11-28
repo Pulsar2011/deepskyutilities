@@ -55,6 +55,8 @@ void cuda_launch_kernel(Morphology::ktype  op,
 class CUDABackend : public Backend
 {
 public:
+    const char* name() const override { return "cuda"; }
+
     bool available() const override
     {
         int nDevices = 0;

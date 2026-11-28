@@ -1195,8 +1195,10 @@ namespace DST
         template <typename T, typename K>
         std::shared_ptr<FITScube> opening(const std::shared_ptr< FITSimg<K> >& in, const kernel<T>& k, size_t nThreads)
         {
+            // erosion<T,K> returns a FITSimg<U> (U = promoted type), not a FITSimg<K>
+            using U = typename kernel<T>::template promote_with<K>;
             std::shared_ptr<FITScube> eroded = erosion<T,K>(in,k,nThreads);
-            std::shared_ptr<FITScube> opened = dilation<T,K>(std::dynamic_pointer_cast< FITSimg<K> >(eroded),k,nThreads);
+            std::shared_ptr<FITScube> opened = dilation<T,U>(std::dynamic_pointer_cast< FITSimg<U> >(eroded),k,nThreads);
 
             opened->HDU().ValueForKey("DST_PROC","OPENING",key_type::fChar,"Processing history keyword");
             opened->HDU().ValueForKey("DST_VER",DST::gGIT::version_short(),"DST framwork version library");
@@ -1295,8 +1297,10 @@ namespace DST
         template <typename T, typename K>
         std::shared_ptr<FITScube> closing(const std::shared_ptr< FITSimg<K> >& in, const kernel<T>& k, size_t nThreads)
         {
+            // dilation<T,K> returns a FITSimg<U> (U = promoted type), not a FITSimg<K>
+            using U = typename kernel<T>::template promote_with<K>;
             std::shared_ptr<FITScube> dilated = dilation<T,K>(in,k,nThreads);
-            std::shared_ptr<FITScube> closed = erosion<T,K>(std::dynamic_pointer_cast< FITSimg<K> >(dilated),k,nThreads);
+            std::shared_ptr<FITScube> closed = erosion<T,U>(std::dynamic_pointer_cast< FITSimg<U> >(dilated),k,nThreads);
 
             closed->HDU().ValueForKey("DST_PROC","CLOSING",key_type::fChar,"Processing history keyword");
             closed->HDU().ValueForKey("DST_VER",DST::gGIT::version_short(),key_type::fChar,"DST framwork version library");

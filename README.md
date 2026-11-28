@@ -254,17 +254,49 @@ finder.toFITS_LDAC("sources.ldac");
 
 ## GPU Support
 
-The library ships a multi-backend GPU dispatch layer for morphological operators used by `DST::algorithms::starFinder`. The backend is selected at CMake configure time. At runtime, dispatch is **automatic**: float and integer images are processed on GPU; double-precision images always fall back to CPU.
+The library ships a multi-backend GPU dispatch layer for morphological operators used by `DST::algorithms::starFinder`. The backend is selected at CMake configure time, and one GPU backend at most is compiled into a build. At runtime, dispatch is **automatic**: float and integer images are processed on GPU; double-precision images always fall back to CPU.
 
 ### Backend status
 
 | Backend | CMake option | Validated | Notes |
 |---|---|---|---|
 | **CPU** (reference) | always on | **Yes** — full test suite | Multi-threaded C++ fallback |
+| **Metal** | `USE_METAL` (ON by default on Apple Silicon) | Checked pixel by pixel against the CPU by `gTest_morpho-GPU` | macOS 15 or later; no Xcode needed |
 | **Vulkan Compute** | `USE_VULKAN=ON` | **Yes** — validated against CPU | Tested on macOS (MoltenVK) and Linux |
 | CUDA | *(not yet wired)* | No — lacking test facilities | Source in `gpu/morpho.cu` |
 | HIP/ROCm | *(not yet wired)* | No — lacking test facilities | Source in `gpu/morpho.hip` |
 | MPI | `USE_MPI=ON` | No — lacking test facilities | Domain-decomposition for distributed clusters |
+
+### Choosing the backend
+
+- `USE_VULKAN=ON` selects Vulkan, on Linux and on macOS; it disables Metal.
+- Otherwise, on Apple Silicon, `USE_METAL` is ON by default: Metal is used when metal-cpp is found (see below). Without metal-cpp, CMake says so and the build has no GPU backend.
+- `-DUSE_METAL=OFF -DUSE_VULKAN=OFF` builds the CPU path only.
+
+The choice is kept in the CMake cache of each build directory. To switch back and forth, use one build directory per backend, through the presets:
+
+| Backend | Configure, build and test | Build directory |
+|---|---|---|
+| Metal | `cmake --preset metal && cmake --build --preset metal -j && ctest --preset metal` | `build-metal/` |
+| Vulkan | `cmake --preset vulkan && cmake --build --preset vulkan -j && ctest --preset vulkan` | `build-vulkan/` |
+| CPU only | `cmake --preset cpu && cmake --build --preset cpu -j && ctest --preset cpu` | `build-cpu/` |
+| Automatic | `cmake --preset default` (Metal on Apple Silicon unless `USE_VULKAN=ON`) | `build/` |
+
+In one build directory, the cached options decide: `-DUSE_VULKAN=ON` gives Vulkan, `-DUSE_VULKAN=OFF` gives Metal again (Apple Silicon), `-DUSE_METAL=OFF -DUSE_VULKAN=OFF` the CPU. `--target install` from any build directory installs into the same `$DeepSkyROOT`: the last install wins.
+
+`Backend::create()` returns the backend the build has, or the CPU backend when the GPU cannot be initialised. The environment variable `DST_BACKEND=cpu` forces the CPU backend (to compare GPU and CPU results with the same executable).
+
+### Enabling Metal (macOS, Apple Silicon)
+
+**Prerequisites:** macOS 15 or later, the Command Line Tools (`xcode-select --install`; Xcode itself is not needed), and [metal-cpp](https://developer.apple.com/metal/cpp/), a header-only C++ interface to Metal. Unpack metal-cpp into `$DeepSkyROOT/include/metal-cpp` (the folder that contains `Foundation/` and `Metal/`), or tell CMake where it is:
+
+```bash
+cmake --preset metal                                   # metal-cpp in $DeepSkyROOT/include/metal-cpp
+cmake --preset metal -DMETAL_CPP_DIR=/path/to/metal-cpp
+cmake --build --preset metal -j
+```
+
+The Metal Shading Language source (`include/DSTools/DSTmorph_ops.h` followed by `src/gpu/shaders/morpho.metal`) is embedded in `libDSTools` at build time and compiled by Metal when the first backend is created: the per-pixel code is the same as on the CPU. metal-cpp is a private dependency of `libDSTools`; projects that use DSTools do not need it.
 
 ### Enabling Vulkan Compute
 
@@ -295,6 +327,8 @@ cmake --build build -j
 Requires an MPI implementation (`OpenMPI`, `MPICH`, etc.) installed and findable by `find_package(MPI)`.
 
 ### Combining backends
+
+MPI can be combined with the GPU backend of the build:
 
 ```bash
 cmake --preset default -DUSE_VULKAN=ON -DUSE_MPI=ON
@@ -331,18 +365,21 @@ data in `build/testdata` and write their files there.
 cd build && ./bin/gTest_findStars
 ```
 
-### GPU tests (requires `USE_VULKAN=ON`)
+### GPU tests (Metal or Vulkan build)
 
 ```bash
-cd build && ./bin/gTest_findStars-GPU
+cd build-metal && ./bin/gTest_morpho-GPU && ./bin/gTest_findStars-GPU     # or build-vulkan
 ```
 
-The GPU test suite covers:
-- Backend creation and eligibility checks (`GPUBackendTest`)
+`gTest_morpho-GPU` checks the GPU backend of the build pixel by pixel against the CPU per-pixel functions: every pixel type and operation, masks, NaN and Inf, chained runs, 3-D cubes, unusual kernel shapes and large images. It skips in a build without GPU backend. Running it in a Metal build and in a Vulkan build cross-checks the two backends.
+
+The `gTest_findStars-GPU` suite covers:
+- Backend creation and eligibility checks (`GPUBackendTest`); `Backend::create()` must return the backend of the build (or the CPU one with `DST_BACKEND=cpu`)
 - Morphological correctness vs. CPU reference for float and uint16 images (`GPUMorphoTest`)
 - Full `_findStarsMorpho` pipeline GPU vs. CPU (`StarFinderMorphoPipelineGPU`)
 - End-to-end star detection — MORPHO, SNR, THRESHOLD methods (`StarFinderGPUTest`)
-- Performance benchmarks on 512×512 and 2040×2040 images (`GPUPerfTest`)
+- Performance smoke tests on 512×512 and 2040×2040 images (`GPUPerfTest`)
+- A benchmark, run only with `DST_BENCH=1 ./bin/gTest_findStars-GPU --gtest_filter=GPUPerfTest.Benchmark`: 1024² and 4096² float and uint16 images, 3×3 / 5×5 / 15×15 kernels, correlation, dilation and median, GPU vs multi-threaded CPU, printed as a Markdown table
 
 ### Astrometry tests
 

@@ -8,7 +8,8 @@
 //    • Non-GPU-eligible pixel types (double, int64, uint64, size_t)
 //      → CPU path (DST::Morphology:: functions), nThreads is used.
 //    • GPU-eligible pixel types (all ≤ 32-bit integers + float)
-//      → GPUContext path if backend.available(), else CPU fallback.
+//      → GPUContext path if backend.accelerated() (a real GPU, or MPI), else the
+//        multi-threaded CPU path (CPUBackend included: its per-pixel loop is single-threaded).
 //
 //  Output type on GPU path is always K (the input pixel type).
 //  Output type on CPU path is the promoted type U = kernel<T>::promote_with<K>,
@@ -142,7 +143,7 @@ std::shared_ptr<FITScube> dilation(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::dilation<T, K>(in, k, nThreads);
     else
     {
-        if(backend.available())
+        if(backend.accelerated())
             return detail::gpu_single<K, T>(backend, *in, k, "DILATION");
         else
             return DST::Morphology::dilation<T, K>(in, k, nThreads);
@@ -190,7 +191,7 @@ std::shared_ptr<FITScube> erosion(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::erosion<T, K>(in, k, nThreads);
     else
     {
-        if(backend.available())
+        if(backend.accelerated())
             return detail::gpu_single<K, T>(backend, *in, k, "EROSION");
         else
             return DST::Morphology::erosion<T, K>(in, k, nThreads);
@@ -238,7 +239,7 @@ std::shared_ptr<FITScube> correlate(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::correlate<T, K>(in, k, nThreads, normalize);
     else
     {
-        if(backend.available())
+        if(backend.accelerated())
         {
             // Build a kernel tagged with the correct correlate ktype
             const auto ktype_tag = normalize ? DST::Morphology::ktype::nCORRELATE
@@ -293,7 +294,7 @@ std::shared_ptr<FITScube> opening(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::opening<T, K>(in, k, nThreads);
     else
     {
-        if(backend.available())
+        if(backend.accelerated())
         {
             const DST::Morphology::kernel<T> k_ero(k.data(), k.sizes(),
                                                     DST::Morphology::ktype::ERODE);
@@ -346,7 +347,7 @@ std::shared_ptr<FITScube> closing(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::closing<T, K>(in, k, nThreads);
     else
     {
-        if(backend.available())
+        if(backend.accelerated())
         {
             const DST::Morphology::kernel<T> k_dil(k.data(), k.sizes(),
                                                     DST::Morphology::ktype::DILATE);
@@ -401,7 +402,7 @@ std::shared_ptr<FITScube> wTopHat(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::wTopHat<T, K>(in, k, nThreads);
     else
     {
-        if(!backend.available())
+        if(!backend.accelerated())
             return DST::Morphology::wTopHat<T, K>(in, k, nThreads);
 
         // Compute opening on GPU (erode → dilate, device-resident)
@@ -467,7 +468,7 @@ std::shared_ptr<FITScube> bTopHat(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::bTopHat<T, K>(in, k, nThreads);
     else
     {
-        if(!backend.available())
+        if(!backend.accelerated())
             return DST::Morphology::bTopHat<T, K>(in, k, nThreads);
 
         // Compute closing on GPU (dilate → erode, device-resident)
@@ -536,7 +537,7 @@ std::shared_ptr<FITScube> gradiant(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::gradiant<T, K>(in, k, nThreads);
     else
     {
-        if(!backend.available())
+        if(!backend.accelerated())
             return DST::Morphology::gradiant<T, K>(in, k, nThreads);
 
         const DST::Morphology::kernel<T> k_dil(k.data(), k.sizes(),
@@ -617,7 +618,7 @@ std::shared_ptr<FITScube> folding(const std::shared_ptr< FITSimg<K> >& in,
         return DST::Morphology::folding<T, K>(in, k, nThreads);
     else
     {
-        if(backend.available())
+        if(backend.accelerated())
             return detail::gpu_single<K, T>(backend, *in, k, "FOLD");
         else
             return DST::Morphology::folding<T, K>(in, k, nThreads);
