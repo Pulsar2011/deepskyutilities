@@ -380,6 +380,103 @@ TEST_F(StackBasicTest, PrintInfo)
 }
 
 // ----------------------------------------------------------------------------
+// Sigma clipping — one hot pixel in one frame is rejected; mean is restored.
+//   Frames have small deterministic noise around 100; frame 3, pixel 55 = 10000.
+// ----------------------------------------------------------------------------
+TEST_F(StackBasicTest, SigmaClipRejectsHotPixel)
+{
+    const size_t npix = kW * kH;
+    auto noisy = [&](double offset) {
+        auto img = makeUniform10x10();
+        for (size_t i = 0; i < npix; ++i)
+            img->SetPixelValue(static_cast<int16_t>(100 + ((i * 7) % 3) + offset), i);
+        return img;
+    };
+    std::vector<std::shared_ptr<DSL::FITSimg<int16_t>>> fr;
+    for (int f = 0; f < 12; ++f) fr.push_back(noisy(f % 2));
+    fr[3]->SetPixelValue(static_cast<int16_t>(10000), 55);
+
+    diagStacker_ = std::make_unique<DST::stack>(fr[0], stack::StackingMethod::MEAN);
+    for (size_t f = 1; f < fr.size(); ++f) diagStacker_->push_back(fr[f]);
+
+    auto before = diagStacker_->combine();
+    EXPECT_GT(before->DoubleValueAtPixel(55), 500.); // contaminated
+
+    diagStacker_->setSigmaClip(3.0, 3.0);
+    diagCombined_ = diagStacker_->combine();
+    EXPECT_LT(diagCombined_->DoubleValueAtPixel(55), 105.);
+    EXPECT_GT(diagCombined_->DoubleValueAtPixel(55), 99.);
+
+    // clearSigmaClip restores the contaminated result
+    diagStacker_->clearSigmaClip();
+    EXPECT_GT(diagStacker_->combine()->DoubleValueAtPixel(55), 500.);
+}
+
+// ----------------------------------------------------------------------------
+// Sigma clipping — constant stacks (zero variance) must not be clipped away.
+// ----------------------------------------------------------------------------
+TEST_F(StackBasicTest, SigmaClipConstantStackUntouched)
+{
+    auto& stacker = buildStack(stack::StackingMethod::MEAN);
+    stacker.setSigmaClip(3.0);
+    diagCombined_ = stacker.combine();
+    ASSERT_NE(diagCombined_, nullptr);
+    assertAllPixels(*diagCombined_, kVal, 1e-9, std::to_string(__LINE__));
+}
+
+// ----------------------------------------------------------------------------
+// reserve(): pre-allocated cube gives the same result as a growing one, also when
+// fewer frames than reserved are pushed (cube is trimmed) and when more are pushed.
+// ----------------------------------------------------------------------------
+TEST_F(StackBasicTest, ReserveMatchesGrowingCube)
+{
+    auto makeFrame = [&](int v) {
+        auto img = makeUniform10x10();
+        for (size_t i = 0; i < img->Nelements(); ++i)
+            img->SetPixelValue(static_cast<int16_t>(v + (i % 4)), i);
+        return img;
+    };
+
+    auto run = [&](size_t reserveN, int nFrames) {
+        DST::stack s(makeFrame(10), stack::StackingMethod::MEAN);
+        if (reserveN) s.reserve(reserveN);
+        for (int f = 1; f < nFrames; ++f) s.push_back(makeFrame(10 + 3 * f));
+        EXPECT_EQ(s.getStack()->Size(3), static_cast<size_t>(nFrames));
+        return s.combine();
+    };
+
+    // (a single-frame stack is a 2-D cube and combine() throws by design: not tested here)
+    for (int nFrames : {2, 6}) {
+        auto ref = run(0, nFrames);
+        for (size_t r : {size_t(2), size_t(6), size_t(9)}) {
+            auto res = run(r, nFrames);
+            for (size_t i = 0; i < ref->Nelements(); ++i)
+                EXPECT_NEAR(res->DoubleValueAtPixel(i), ref->DoubleValueAtPixel(i), 1e-9)
+                    << "reserve=" << r << " frames=" << nFrames << " pixel " << i;
+        }
+    }
+}
+
+// setUseWCS(false) copies directly and refuses frames of a different size.
+TEST_F(StackBasicTest, NoWCSModeRequiresSameSize)
+{
+    DST::stack s(refImg, stack::StackingMethod::MEAN);
+    s.setUseWCS(false);
+    s.push_back(makeUniform10x10());
+    auto small = std::make_shared<DSL::FITSimg<int16_t>>(std::vector<size_t>{5, 5});
+    EXPECT_THROW(s.push_back(small), FITSexception);
+    auto res = s.combine();
+    assertAllPixels(*res, kVal, 1e-9);
+}
+
+TEST_F(StackBasicTest, SigmaClipBadThresholdThrows)
+{
+    auto& stacker = buildStack(stack::StackingMethod::MEAN);
+    EXPECT_THROW(stacker.setSigmaClip(0.0), FITSexception);
+    EXPECT_THROW(stacker.setSigmaClip(3.0, -1.0), FITSexception);
+}
+
+// ----------------------------------------------------------------------------
 // Test 1.2d — WEIGHTED_MEAN with weight-count mismatch should throw
 //   (fWeights.size() != fStack->Size(3) at combine() time)
 // ----------------------------------------------------------------------------

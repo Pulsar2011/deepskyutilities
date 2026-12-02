@@ -107,18 +107,25 @@ namespace DST
              */
             enum class StackingMethod
             {
+                SUM,            ///< Sum of unmasked pixel values across all layers.
+                MIN,            ///< Minimum of unmasked pixel values across all layers.
+                MAX,            ///< Maximum of unmasked pixel values across all layers.
                 MEAN,           ///< Arithmetic mean of unmasked pixel values across all layers.
                 MEDIAN,         ///< Median of unmasked pixel values across all layers.
                 WEIGHTED_MEAN,  ///< Weighted arithmetic mean; weights are set via push_back(image, weight).
-                LSF             /**< Slope of a linear least-squares fit to the running cumulative
+                LSF,            /**< Slope of a linear least-squares fit to the running cumulative
                                  *   flux as a function of layer index.  Equivalent to a
                                  *   robust estimator of the per-layer mean flux.
                                  *   Requires at least 2 unmasked layers per pixel. */
+                MEANOFSQRS,     ///< Mean of squares of unmasked pixel values across all layers.
+                VAR             ///< Variance of unmasked pixel values across all layers.
             };
 
         private:
             /// @name Internal state
             /// @{
+
+            DSL::unit funit;
 
             /**
              * @brief Internal data cube storing all rebinned input layers.
@@ -129,7 +136,23 @@ namespace DST
              * subsequent layers are added by push_back().  All values are stored as
              * `double` regardless of the original FITS pixel type.
              */
-            std::shared_ptr< FITSimg<double> > fStack;
+            mutable std::shared_ptr< FITSimg<double> > fStack;
+
+            /// Whether push_back() may reproject frames through their WCS (see setUseWCS()).
+            bool   fUseWCS   = true;
+            /// Number of layers allocated up-front by reserve() (0 = cube is always exactly sized).
+            mutable size_t fCapacity = 0;
+            /// Number of layers actually filled when the cube was pre-allocated by reserve().
+            mutable size_t fFilled   = 0;
+
+            /// Shrink a pre-allocated cube to the layers actually filled (no-op otherwise).
+            void _trim() const;
+
+            /// True when @p image can be copied into the stack with no resampling.
+            bool _sameGrid(const FITScube& image) const;
+
+            /// Store one finished layer (data + mask) at the end of the cube.
+            void _appendLayer(FITSimg<double>& layer, const std::vector<uint8_t>& masked, const double& weight);
 
             /**
              * @brief Per-layer combination weights for `WEIGHTED_MEAN` stacking.
@@ -142,6 +165,8 @@ namespace DST
              * when combine() is called with `StackingMethod::WEIGHTED_MEAN`.
              */
             std::vector<double> fWeights;
+
+            std::valarray<bool> fClipped;                                 ///< per-sample sigma-clipping mask (empty = no clipping)
 
             /**
              * @brief Currently active stacking method.
@@ -156,6 +181,92 @@ namespace DST
             // ---------------------------------------------------------------
             /// @name Private combination workers
             /// @{
+
+            /**
+             * @brief Combine all layers by arithmetic sum.
+             *
+             * @details
+             * For each pixel position @f$n@f$, iterates over the @f$N_l@f$ layers,
+             * ignoring masked pixels, and writes
+             * @f[
+             *   \text{result}[n] = \sum_{l \,:\, \text{unmasked}} v_{l,n}
+             * @f]
+             * where @f$v_{l,n}@f$ is the value of layer @f$l@f$ at pixel @f$n@f$.
+             * Pixels with no valid layer are masked in the output.
+             * Computation is parallelised across all available hardware threads.
+             *
+             * @param[out] outImg  Pre-allocated output image of matching dimensions.
+             */
+            void _stackBySum        ( std::shared_ptr< FITSimg<double> >& outImg) const;
+
+            /**
+             * @brief Combine all layers by arithmetic sum.
+             *
+             * @details
+             * For each pixel position @f$n@f$, iterates over the @f$N_l@f$ layers,
+             * ignoring masked pixels, and writes
+             * @f[
+             *   \text{result}[n] = \min(v_{l,n})
+             * @f]
+             * where @f$v_{l,n}@f$ is the value of layer @f$l@f$ at pixel @f$n@f$.
+             * Pixels with no valid layer are masked in the output.
+             * Computation is parallelised across all available hardware threads.
+             *
+             * @param[out] outImg  Pre-allocated output image of matching dimensions.
+             */
+            void _stackByMin        ( std::shared_ptr< FITSimg<double> >& outImg) const;
+
+            /**
+             * @brief Combine all layers by arithmetic sum.
+             *
+             * @details
+             * For each pixel position @f$n@f$, iterates over the @f$N_l@f$ layers,
+             * ignoring masked pixels, and writes
+             * @f[
+             *   \text{result}[n] = \max(v_{l,n})
+             * @f]
+             * where @f$v_{l,n}@f$ is the value of layer @f$l@f$ at pixel @f$n@f$.
+             * Pixels with no valid layer are masked in the output.
+             * Computation is parallelised across all available hardware threads.
+             *
+             * @param[out] outImg  Pre-allocated output image of matching dimensions.
+             */
+            void _stackByMax        ( std::shared_ptr< FITSimg<double> >& outImg) const;
+
+            /**
+             * @brief Combine all layers by arithmetic sum.
+             *
+             * @details
+             * For each pixel position @f$n@f$, iterates over the @f$N_l@f$ layers,
+             * ignoring masked pixels, and writes
+             * @f[
+             *   \text{result}[n] = \frac{\sum_{l \,:\, \text{unmasked}} v_{l,n}^2}{N_{\text{valid}}}
+             * @f]
+             * where @f$v_{l,n}@f$ is the value of layer @f$l@f$ at pixel @f$n@f$.
+             * Pixels with no valid layer are masked in the output.
+             * Computation is parallelised across all available hardware threads.
+             *
+             * @param[out] outImg  Pre-allocated output image of matching dimensions.
+             */
+            void _stackByMeanOfSqr  ( std::shared_ptr< FITSimg<double> >& outImg) const;
+
+            /**
+             * @brief Combine all layers by arithmetic sum.
+             *
+             * @details
+             * For each pixel position @f$n@f$, iterates over the @f$N_l@f$ layers,
+             * ignoring masked pixels, and writes
+             * @f[
+             *   \text{result}[n] = \frac{\sum_{l \,:\, \text{unmasked}} (v_{l,n} - \bar{v}_n)^2}{N_{\text{valid}}}
+             * @f]
+             * where @f$v_{l,n}@f$ is the value of layer @f$l@f$ at pixel @f$n@f$ and @f$\bar{v}_n@f$ is the mean of the unmasked values at pixel @f$n@f$.
+             * Pixels with no valid layer are masked in the output.
+             * Computation is parallelised across all available hardware threads.
+             *
+             * @param[out] outImg  Pre-allocated output image of matching dimensions.
+             */
+            void _stackByVariance   ( std::shared_ptr< FITSimg<double> >& outImg) const;
+
 
             /**
              * @brief Combine all layers by arithmetic mean.
@@ -358,6 +469,28 @@ namespace DST
              */
             void push_back(const std::shared_ptr< const FITScube>& image, const double& weight);
 
+            /**
+             * @brief Pre-allocate the cube for @p nLayers layers (reference included).
+             *
+             * @details Call once, right after construction, when the number of frames is
+             * known.  The cube is then allocated a single time and every push_back()
+             * writes its layer in place, instead of re-allocating and copying the whole
+             * cube at each call (O(N^2) time and twice the memory).  If fewer frames are
+             * pushed than reserved, the cube is trimmed automatically before use.
+             */
+            void reserve(size_t nLayers);
+
+            /**
+             * @brief Enable or disable WCS-based reprojection in push_back().
+             *
+             * @details With @p use = true (default) every frame is reprojected onto the
+             * reference grid, except when it has the same size and WCS as the reference
+             * (or neither has a WCS), in which case it is copied directly (fast path).
+             * With @p use = false frames are never resampled: they must have the same
+             * dimensions as the reference and are copied pixel by pixel.
+             */
+            void setUseWCS(bool use);
+
             /// @}
 
             // ---------------------------------------------------------------
@@ -373,6 +506,16 @@ namespace DST
              *           Returns `"undefined"` for unrecognised values.
              */
             static const std::string methodName(const StackingMethod& m);
+
+            /**
+             * @brief Return a short human-readable name for a stacking method.
+             *
+             * @param m  A `StackingMethod` enumerator value.
+             * @return   A lowercase string such as `"mean"`, `"median"`,
+             *           `"weighted"`, or `"lsf"`.
+             *           Returns `"undefined"` for unrecognised values.
+             */
+            static const std::string methodShortName(const StackingMethod& m);
 
             /**
              * @brief Return the currently active stacking method.
@@ -457,6 +600,31 @@ namespace DST
              * @param os  Destination output stream (e.g. `std::cout`).
              */
             void PrintInfo(std::ostream& os) const;
+
+
+            /**
+             * @brief Symmetric sigma clipping: equivalent to setSigmaClip(sigma, sigma).
+             */
+            void setSigmaClip(double sigma);
+
+            /**
+             * @brief Iterative per-pixel sigma clipping across layers.
+             *
+             * @details For each pixel, the mean and sample standard deviation (N-1)
+             * of the valid layer values are computed (two-pass); values outside
+             * `[mean - kLow*sigma, mean + kHigh*sigma]` are rejected, and this is
+             * repeated until nothing more is rejected or @p maxIter is reached.
+             * Pixels with fewer than 3 valid values, or zero spread, are untouched.
+             * The mask is applied by all subsequent combine() calls and is discarded
+             * by push_back() or clearSigmaClip().  With N layers a single outlier
+             * can never exceed (N-1)/sqrt(N) sigma, so small stacks need a k below that.
+             *
+             * @throw FITSexception (`VALUE_UNDEFINED`) if kLow or kHigh is not finite and > 0.
+             */
+            void setSigmaClip(double kLow, double kHigh, size_t maxIter = 5);
+
+            /// @brief Remove any clipping mask.
+            void clearSigmaClip();
 
             /// @}
     };

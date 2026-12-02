@@ -1,3 +1,14 @@
+/**
+ * @file DSTastrometry.cxx
+ * @brief Implementation of DST::astrometry::solver.
+ * @author GILLARD William — Centre de Physique des Particules de Marseille
+ *
+ * @copyright Licensed under PolyForm Noncommercial 1.0.0.
+ * You may use, share and adapt this code for noncommercial purposes.
+ * Commercial use requires a separate licence from the author.
+ * Full licence text: https://polyformproject.org/licenses/noncommercial/1.0.0/
+ **/
+
 #include <stdexcept>
 #include <iostream>
 #include <iomanip>

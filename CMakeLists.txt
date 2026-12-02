@@ -633,6 +633,15 @@ if(ASDF2FITS_USABLE)
     target_link_libraries(FitsViewer PRIVATE asdf2fits::asdf2fits)
 endif()
 
+
+#-------------------- FitsStacker
+add_executable(FitsStacker utilities/FitsStacker/DSTfitsStacking.cxx)
+target_link_libraries(FitsStacker PRIVATE DSTools)
+if(ASDF2FITS_USABLE)
+    target_compile_definitions(FitsStacker PRIVATE __WITH_ASDF__)
+    target_link_libraries(FitsStacker PRIVATE asdf2fits::asdf2fits)
+endif()
+
 #-------------------- Tests
 if(BUILD_TESTS)
     message("${Red}----------- GoogleTest -----------${ColourReset}")
@@ -738,7 +747,7 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/json/include/nlohmann
 )
 # scamp executable (built by ExternalProject, not a CMake target)
 install(PROGRAMS ${SCAMP_PROGRAM} DESTINATION exe)
-install(TARGETS DSTools FitsViewer
+install(TARGETS DSTools FitsViewer FitsStacker
     RUNTIME DESTINATION exe
     LIBRARY DESTINATION lib
     ARCHIVE DESTINATION lib

@@ -27,12 +27,249 @@
 #include <DSTools/DSTimageStacking.h>
 #include <DSTmath/DSTgeo.h>
 #include <thread>
+#include <cmath>
 #include <algorithm>
 #include <queue>           // std::queue — BFS frontier
 #include <unordered_set>   // std::unordered_set — BFS visited tracking
+#include <atomic>
+#include <exception>
+#include <map>
 
 namespace DST
 {
+#pragma region - helpers (file-local)
+namespace
+{
+    /**
+     * @brief Test whether a string begins with a given prefix.
+     * @param s  String to test.
+     * @param p  Prefix (null-terminated).
+     * @return `true` if @p s starts with @p p.
+     */
+    bool startsWith(const std::string& s, const char* p)
+    {
+        return s.rfind(p, 0) == 0;
+    }
+
+    /**
+     * @brief Tell whether a FITS keyword describes the storage layout of a cube.
+     *
+     * @details Storage keywords (`BITPIX`, `BSCALE`, `BZERO`, `BLANK`, `NAXIS*`,
+     * `NAXES`, `EXTEND`, `PCOUNT`, `GCOUNT`) are specific to one particular cube and
+     * must not be copied to another cube of a different shape or type.
+     *
+     * @param k  Keyword name.
+     * @return `true` if @p k is a storage keyword.
+     */
+    bool isStorageKey(const std::string& k)
+    {
+        return k.find("BITPIX") != std::string::npos ||
+               k.find("BSCALE") != std::string::npos ||
+               k.find("BZERO" ) != std::string::npos ||
+               k.find("BLANK" ) != std::string::npos ||
+               k.find("NAXIS" ) != std::string::npos ||
+               k.find("NAXES" ) != std::string::npos ||
+               k.find("EXTEND") != std::string::npos ||
+               k.find("PCOUNT") != std::string::npos ||
+               k.find("GCOUNT") != std::string::npos;
+    }
+
+    /**
+     * @brief Tell whether a FITS keyword belongs to the artificial 3rd (layer) axis.
+     *
+     * @details The stack cube carries a plain linear "FRAME" axis (`CTYPE3`, `CRPIX3`,
+     * `CRVAL3`, `CDELT3`, ...) that is not part of the sky WCS of a 2-D image.  This
+     * matches the per-axis keywords ending in `3` (`CTYPE`, `CRPIX`, `CRVAL`, `CDELT`,
+     * `CUNIT`, `PC`, `CD`) and `WCSAXES` (its value depends on the number of axes).
+     * Keywords such as `PV2_3` or `A_0_3` are real distortion parameters and are not matched.
+     *
+     * @param k  Keyword name.
+     * @return `true` if @p k must be ignored when working on the 2-D sky WCS.
+     */
+    bool isLayerAxisKey(const std::string& k)
+    {
+        if(k == "WCSAXES")
+            return true;
+        const bool axisKey = startsWith(k,"CTYPE") ||
+                             startsWith(k,"CRPIX") ||
+                             startsWith(k,"CRVAL") ||
+                             startsWith(k,"CDELT") ||
+                             startsWith(k,"CUNIT") ||
+                             startsWith(k,"PC") ||
+                             startsWith(k,"CD");
+        return axisKey && !k.empty() && k.back() == '3';
+    }
+
+    /**
+     * @brief Tell whether a cube header defines a sky WCS on axes 1.
+     *
+     * @details Looks for `CTYPE1`, `CD1_1`, `PC1_1` or `CRVAL1` in the header.  The
+     * header is used rather than FITScube::HasWorldCoordinates() because the stack
+     * cube always has a (layer-axis only) WCS once it is 3-D.
+     *
+     * @param c  Cube to inspect.
+     * @return `true` if a sky WCS is described.
+     */
+    bool hasCelestialKeys(const FITScube& c)
+    {
+        const FITShdu& h = c.HDU();
+        return h.Exists("CTYPE1") || h.Exists("CD1_1") || h.Exists("PC1_1") || h.Exists("CRVAL1");
+    }
+
+    /**
+     * @brief Collect the WCS keywords of axes 1 and 2 as a keyword → value-string map.
+     *
+     * @details Two cubes with equal signatures describe the same pixel grid on the sky.
+     * Values are compared as text, which is conservative: `"1.0"` and `"1"` differ, in
+     * which case the caller simply falls back to the (slower, always correct) reprojection.
+     * Layer-axis keywords are excluded (see isLayerAxisKey()).
+     *
+     * @param c  Cube to inspect.
+     * @return Map of the relevant keywords.
+     */
+    std::map<std::string,std::string> wcsSignature(const FITScube& c)
+    {
+        static const char* prefixes[] = {"CTYPE","CRPIX","CRVAL","CDELT","CUNIT",
+                                         "CD1_","CD2_","PC1_","PC2_","PV",
+                                         "LONPOLE","LATPOLE","RADESYS","EQUINOX",
+                                         "A_","B_","AP_","BP_","PROJP"};
+        std::map<std::string,std::string> sig;
+        for(FITSDictionary::const_iterator it = c.HDU().begin(); it != c.HDU().end(); ++it)
+        {
+            if(isLayerAxisKey(it->first))
+                continue;
+            for(const char* p : prefixes)
+            {
+                if(startsWith(it->first,p))
+                {
+                    sig[it->first] = it->second.value();
+                    break;
+                }
+            }
+        }
+        return sig;
+    }
+
+    /**
+     * @brief Build a light, independent copy of the sky WCS of a cube.
+     *
+     * @details WCSLIB keeps mutable scratch state inside its structures, so a WCS can not
+     * be shared between threads.  The clone is a 2-D `int8_t` image of the given size
+     * (one byte per pixel, only there to give it the right geometry) whose header is a copy
+     * of @p src without storage and layer-axis keywords; its WCS is rebuilt from that header,
+     * so it owns separate WCSLIB state.  Pixel data of the clone are meaningless: use it only
+     * for WorldCoordinates() / World2Pixel().
+     *
+     * @param src  Cube whose WCS is cloned.
+     * @param nx   Width of the clone  (pixels).
+     * @param ny   Height of the clone (pixels).
+     * @return Clone, to be used by one thread only.
+     */
+    std::shared_ptr<FITSimg<int8_t>> makeGeometryClone(const FITScube& src, size_t nx, size_t ny)
+    {
+        auto g = std::make_shared<FITSimg<int8_t>>(std::vector<size_t>{nx, ny});
+        for(FITSDictionary::const_iterator it = src.HDU().begin(); it != src.HDU().end(); ++it)
+        {
+            if(isStorageKey(it->first) || isLayerAxisKey(it->first))
+                continue;
+            g->HDU().ValueForKey(it->first, it->second.value(), it->second.type(), it->second.comment());
+        }
+        if(hasCelestialKeys(src))
+            g->reLoadWCS();
+        return g;
+    }
+
+    /**
+     * @brief Copy an image into a `double` layer without any resampling (multi-threaded).
+     *
+     * @details Pixels are split in contiguous chunks, one per hardware thread; every
+     * thread writes a disjoint range of @p layer and @p masked.  A pixel is flagged in
+     * @p masked if it is masked in @p image or is not finite (NaN/Inf); its value is then
+     * stored as 0.
+     *
+     * @param[in]  image   Source image (must have as many pixels as @p layer).
+     * @param[out] layer   Destination layer.
+     * @param[out] masked  One flag per pixel (1 = to be masked); must have `layer.Nelements()` entries.
+     */
+    void copyLayerDirect(const FITScube& image, FITSimg<double>& layer, std::vector<uint8_t>& masked)
+    {
+        std::valarray<double>& out = *layer.GetData<double>();
+        const size_t n = out.size();
+        const size_t n_threads = std::max(1u, std::thread::hardware_concurrency());
+        const size_t chunk     = (n + n_threads - 1) / n_threads;
+
+        auto worker = [&](size_t b, size_t e)
+        {
+            for(size_t i = b; i < e; ++i)
+            {
+                const double v = image.DoubleValueAtPixel(i);
+                out[i]    = std::isfinite(v) ? v : 0.;
+                masked[i] = (!std::isfinite(v) || image.isMasked(i)) ? 1 : 0;
+            }
+        };
+
+        std::vector<std::thread> threads;
+        for(size_t t = 0; t < n_threads; ++t)
+            threads.emplace_back(worker, std::min(t * chunk, n), std::min((t + 1) * chunk, n));
+        for(auto& th : threads)
+            th.join();
+    }
+
+    /**
+     * @brief Build a new cube with a different number of layers from an existing one.
+     *
+     * @details Used both to pre-allocate (1 layer → N layers, see stack::reserve()) and to
+     * trim (N → fewer, see stack::_trim()).  The new cube is 2-D when @p nLayers is 1,
+     * otherwise 3-D.  The header is copied without storage and layer-axis keywords; for a
+     * 3-D cube with a sky WCS the layer axis (`CTYPE3`='FRAME', `CRPIX3`, `CRVAL3`,
+     * `CDELT3`) is added back and the WCS is rebuilt.  Data and mask of the first
+     * @p nCopy layers are copied; the remaining layers are zero and unmasked.
+     *
+     * @param src      Source cube (2-D, or 3-D with at least @p nCopy layers).
+     * @param nLayers  Number of layers of the new cube (>= @p nCopy, >= 1).
+     * @param nCopy    Number of leading layers copied from @p src.
+     * @return The new cube.
+     */
+    std::shared_ptr<FITSimg<double>> reshapeCube(const FITSimg<double>& src, size_t nLayers, size_t nCopy)
+    {
+        const size_t nx = src.Size(1), ny = src.Size(2), stride = nx * ny;
+
+        std::vector<size_t> dims{nx, ny};
+        if(nLayers > 1) dims.push_back(nLayers);
+        auto cube = std::make_shared<FITSimg<double>>(dims);
+
+        for(FITSDictionary::const_iterator it = src.HDU().begin(); it != src.HDU().end(); ++it)
+        {
+            if(isStorageKey(it->first) || isLayerAxisKey(it->first))
+                continue;
+            cube->HDU().ValueForKey(it->first, it->second.value(), it->second.type(), it->second.comment());
+        }
+
+        if(nLayers > 1 && hasCelestialKeys(src))
+        {
+            cube->HDU().ValueForKey("CTYPE3", std::string("FRAME"), DSL::fChar, "Layer index axis");
+            cube->HDU().ValueForKey("CRPIX3", 1.0, "Reference pixel layer axis");
+            cube->HDU().ValueForKey("CRVAL3", 0.0, "Reference value layer axis");
+            cube->HDU().ValueForKey("CDELT3", 1.0, "Pixel scale layer axis");
+        }
+        if(nLayers > 1 || hasCelestialKeys(src))
+            cube->reLoadWCS();
+
+        (*cube->GetData<double>())[std::slice(0, nCopy * stride, 1)] =
+            ((std::valarray<double>)(*src.GetData<double>())[std::slice(0, nCopy * stride, 1)]);
+
+        const std::valarray<bool> m = src.GetMask();
+        std::vector<size_t> idx;
+        for(size_t i = 0; i < nCopy * stride && i < m.size(); ++i)
+            if(m[i]) idx.push_back(i);
+        if(!idx.empty())
+            cube->MaskPixels(idx);
+
+        return cube;
+    }
+}
+#pragma endregion
+
 #pragma region - stack class implementation
 
 #pragma region -- private methods
@@ -113,6 +350,9 @@ namespace DST
                    it->first.find("NAXES" ) != std::string::npos )
                     continue; // skip type/size-specific keywords
                 fStack->HDU().ValueForKey(it->first, it->second.value(), it->second.type(), it->second.comment());
+                
+                if(it->first.find("BUNIT") != std::string::npos)
+                    funit = DSL::unit(it->second.value());
             }
             fStack->reLoadWCS(); // rebuild FITSwcs from the copied header keywords
         }
@@ -220,6 +460,8 @@ namespace DST
              */
             void stack::push_back(const std::shared_ptr< const FITScube>& image, const double& weight)
             {
+                fClipped.resize(0); // layer count changes: any previous clipping mask is stale
+
                 // Point comparison precision: two world-coordinate points are considered
                 // identical if they differ by less than 1e-10 (in the WCS unit, typically degrees).
                 DST::Math::point::precision = 1e-10;
@@ -230,19 +472,41 @@ namespace DST
                 if (image->GetDimension() != 2)
                     throw FITSexception(BAD_DIMEN,"DST::stack","push_back","Only 2D images are supported for stacking.");
 
+                if(image->HDU().Exists("BUNIT"))
+                {
+                    DSL::unit imgUnit = DSL::unit(image->HDU().GetValueForKey("BUNIT"));
+                    if(!imgUnit.dimensionless() && !funit.dimensionless() && imgUnit != funit)
+                        throw FITSexception(BAD_DATATYPE,"DST::stack","push_back","Input image unit does not match stack unit.");
+                }
+
                 //if (image->Size(1) != fStack->Size(1) ||
                 //    image->Size(2) != fStack->Size(2))
                 //    throw FITSexception(BAD_DIMEN,"DST::stack","push_back","Input image dimensions do not match stack dimensions.");
 
+                const size_t nx       = fStack->Size(1);
+                const size_t ny       = fStack->Size(2);
+                const size_t n_pixels = nx * ny;
+
                 // Allocate the rebinned layer — same spatial size as the reference image.
-                FITSimg<double> iLayer = FITSimg<double>({fStack->Size(1), fStack->Size(2)});
+                FITSimg<double> iLayer(std::vector<size_t>{nx, ny});
+                // Pixels to mask in the new layer (written by the workers, applied once at the end).
+                std::vector<uint8_t> masked(n_pixels, 0);
 
-                size_t      pixel_index;
-                pixelCoords dbl_pixel(2);
-                worldCoords wcs;
+                // ---------------------------------------------------------------
+                // Fast path: no resampling needed (WCS disabled, or the frame has the
+                // same size and WCS as the stack, or neither has a sky WCS).
+                // ---------------------------------------------------------------
+                if(!fUseWCS || _sameGrid(*image))
+                {
+                    if(image->Size(1) != nx || image->Size(2) != ny)
+                        throw FITSexception(BAD_DIMEN,"DST::stack","push_back","Input image dimensions do not match stack dimensions (and WCS reprojection is disabled).");
 
-                std::vector<size_t> int_pixel     = std::vector<size_t>(3);
-                int_pixel[2] = 0; // layer index (0 for the new layer being built)
+                    copyLayerDirect(*image, iLayer, masked);
+                    _appendLayer(iLayer, masked, weight);
+                    return;
+                }
+
+                std::valarray<double>& outData = *iLayer.GetData<double>();
 
                 // Cache of input pixels that genuinely overlap the current output pixel.
                 // Built by BFS flood-fill; holds precomputed polygon geometry so the
@@ -268,40 +532,50 @@ namespace DST
                 // while keeping genuinely small partial overlaps.
                 constexpr double kOverlapThreshold = 1e-4;
 
-                size_t n_pixels = fStack->Size(1)*fStack->Size(2);
-
-                for(size_t n = 0; n < n_pixels; n++ )
+                auto printBar = [](size_t pct)
                 {
-                    // --- Progress bar (printed at every 5 % boundary) ---
-                    double progress= static_cast<double>(n)/static_cast<double>(n_pixels)*100.;
+                    const size_t barWidth = 70;
+                    const size_t pos = barWidth * pct / 100;
+                    std::cout << "[";
+                    for (size_t i = 0; i < barWidth; ++i)
+                        std::cout << (i < pos ? "=" : (i == pos ? ">" : " "));
+                    std::cout << "] " << pct << " %\r";
+                    std::cout.flush();
+                };
 
-                    if(!( static_cast<size_t>(progress+0.5)%5) && ( progress - static_cast<double>(static_cast<size_t>(progress+0.5)) ) < 1e-3 )
-                    {
-                        size_t barWidth = 70;
+                // ---------------------------------------------------------------
+                // General path: area-weighted reprojection.  Rows are handed out to
+                // worker threads dynamically.  WCSLIB state is not thread-safe, so every
+                // thread works on its own header-only clones of the two WCS.
+                // ---------------------------------------------------------------
+                const size_t n_threads = std::max<size_t>(1, std::min<size_t>(std::thread::hardware_concurrency(), ny));
+                std::atomic<size_t> nextRow{0};
+                std::atomic<size_t> rowsDone{0};
+                std::vector<std::exception_ptr> errors(n_threads);
 
-                        std::cout << "[";
-                        size_t pos = static_cast<size_t>(barWidth * progress / 100.);
-                        for (size_t i = 0; i < barWidth; ++i)
-                        {
-                            if (i < pos)
-                                std::cout << "=";
-                            else if (i == pos)
-                                std::cout << ">";
-                            else
-                                std::cout << " ";
-                        }
-                        std::cout << "] " << size_t(progress+0.5) << " %\r";
-                        std::cout.flush();
-                    }
+                auto worker = [&](size_t tid)
+                {
+                  try
+                  {
+                    const auto grid = makeGeometryClone(*fStack, nx, ny);       // output grid geometry
+                    const auto img  = makeGeometryClone(*image, img_width, img_height); // input geometry
 
+                    pixelCoords dbl_pixel(2);
+                    worldCoords wcs;
+                    size_t lastPct = 0;
+
+                  for(size_t row = nextRow++; row < ny; row = nextRow++)
+                  {
+                  for(size_t n = row * nx; n < (row + 1) * nx; ++n)
+                  {
                     // -------------------------------------------------------
                     // Step 1a — Get world coordinates of the output pixel centre.
                     // -------------------------------------------------------
-                    wcs = fStack->WorldCoordinates(n,0);
+                    wcs = grid->WorldCoordinates(n,0);
 
                     // Integer pixel coordinates of the output pixel centre (for neighbour enumeration).
-                    const pixelCoords center_pix({static_cast<double>(fStack->PixelCoordinates(n)[0]),
-                                                  static_cast<double>(fStack->PixelCoordinates(n)[1]),
+                    const pixelCoords center_pix({static_cast<double>(n % nx),
+                                                  static_cast<double>(n / nx),
                                                   0});
 
                     // `out_pixel` will accumulate the 8 midpoint vertices that define
@@ -324,7 +598,7 @@ namespace DST
                                                    center_pix[1] + dy * 0.5, 0.});
                         // WorldCoordinates on a 3-D fStack returns 3 elements
                         // {RA, Dec, layer_val}; strip the layer component.
-                        const worldCoords mid_wcs = fStack->WorldCoordinates(mid_pix, 0);
+                        const worldCoords mid_wcs = grid->WorldCoordinates(mid_pix, 0);
                         const worldCoords krn_wcs({mid_wcs[0], mid_wcs[1]});
                         out_pixel.AddPoint(DST::Math::point(krn_wcs));
                     }
@@ -378,7 +652,7 @@ namespace DST
                     // (e.g. projected x = 9.5 with img_width = 10 rounds to 10
                     // which is invalid, but floor gives 9 which overlaps).
                     {
-                        dbl_pixel = image->World2Pixel({wcs[0], wcs[1]}, 0);
+                        dbl_pixel = img->World2Pixel({wcs[0], wcs[1]}, 0);
                         const long sx0 = static_cast<long>(std::floor(dbl_pixel[0]));
                         const long sy0 = static_cast<long>(std::floor(dbl_pixel[1]));
                         for(int sdx : {0, 1})
@@ -423,14 +697,14 @@ namespace DST
                         std::vector<double> D  ({static_cast<double>(cx)    , static_cast<double>(cy)-0.5});
                         std::vector<double> R  ({static_cast<double>(cx)+0.5, static_cast<double>(cy)    });
                         std::vector<double> L  ({static_cast<double>(cx)-0.5, static_cast<double>(cy)    });
-                        in_pixel.AddPoint(DST::Math::point(image->WorldCoordinates(llc)));
-                        in_pixel.AddPoint(DST::Math::point(image->WorldCoordinates(lrc)));
-                        in_pixel.AddPoint(DST::Math::point(image->WorldCoordinates(urc)));
-                        in_pixel.AddPoint(DST::Math::point(image->WorldCoordinates(ulc)));
-                        in_pixel.AddPoint(DST::Math::point(image->WorldCoordinates(U)));
-                        in_pixel.AddPoint(DST::Math::point(image->WorldCoordinates(D)));
-                        in_pixel.AddPoint(DST::Math::point(image->WorldCoordinates(R)));
-                        in_pixel.AddPoint(DST::Math::point(image->WorldCoordinates(L)));
+                        in_pixel.AddPoint(DST::Math::point(img->WorldCoordinates(llc)));
+                        in_pixel.AddPoint(DST::Math::point(img->WorldCoordinates(lrc)));
+                        in_pixel.AddPoint(DST::Math::point(img->WorldCoordinates(urc)));
+                        in_pixel.AddPoint(DST::Math::point(img->WorldCoordinates(ulc)));
+                        in_pixel.AddPoint(DST::Math::point(img->WorldCoordinates(U)));
+                        in_pixel.AddPoint(DST::Math::point(img->WorldCoordinates(D)));
+                        in_pixel.AddPoint(DST::Math::point(img->WorldCoordinates(R)));
+                        in_pixel.AddPoint(DST::Math::point(img->WorldCoordinates(L)));
                         
                         double S = in_pixel.Area();
 
@@ -506,7 +780,7 @@ namespace DST
                     // No overlapping input pixels → skip this output pixel.
                     if(overlap_cache.empty())
                     {
-                        iLayer.MaskPixel(n);
+                        masked[n] = 1;
                         continue;
                     }
 
@@ -589,59 +863,51 @@ namespace DST
 
                         // Accumulate the flux contribution: Δv = v_input × (s / S_input)
                         double increment = image->DoubleValueAtPixel(cand.pixel_index) * ratio;
-                        (*(iLayer.GetData<double>()))[n] += increment;
+                        outData[n] += increment;
 
                     }
 
                     // Mask any output pixel whose accumulated flux is numerically zero.
                     // This happens when the output pixel is entirely outside the input frame
                     // or when all overlapping input pixels were masked.
-                    if(std::abs((*(iLayer.GetData<double>()))[n]) < std::numeric_limits<double>::min())
-                        iLayer.MaskPixel(n);
-                }
+                    if(std::abs(outData[n]) < std::numeric_limits<double>::min())
+                        masked[n] = 1;
+                  } // pixel loop
 
-            // Append the rebinned layer to the internal cube and record its weight.
-            fStack->AddLayer(iLayer);
-            fWeights.push_back(weight);
+                  // Progress: only thread 0 prints, whenever the integer percentage changes.
+                  const size_t done = ++rowsDone;
+                  if(tid == 0)
+                  {
+                      const size_t pct = done * 100 / ny;
+                      if(pct != lastPct)
+                      {
+                          lastPct = pct;
+                          printBar(pct);
+                      }
+                  }
+                  } // row loop
+                  }
+                  catch(...)
+                  {
+                      errors[tid] = std::current_exception();
+                      nextRow = ny;   // stop the other workers
+                  }
+                };
 
-            // After AddLayer the cube may have become 3-D for the first time.
-            // Inject trivial axis-3 WCS keywords so WCSLIB can parse a valid
-            // NAXIS=3 header (plain linear axis: layer index with unit scale).
-            // This is only strictly necessary on the 2D→3D transition, but
-            // writing them every time is harmless and keeps the header consistent.
-            fStack->HDU().ValueForKey("CTYPE3", std::string("FRAME"),   DSL::fChar, "Layer index axis");
-            fStack->HDU().ValueForKey("CRPIX3", 1.0,               "Reference pixel layer axis");   // FITS: layer 0 is pixel 1, world = layer index
-            fStack->HDU().ValueForKey("CRVAL3", 0.0,               "Reference value layer axis");
-            fStack->HDU().ValueForKey("CDELT3", 1.0,               "Pixel scale layer axis");
+                std::vector<std::thread> threads;
+                threads.reserve(n_threads);
+                for(size_t t = 0; t < n_threads; ++t)
+                    threads.emplace_back(worker, t);
+                for(auto& th : threads)
+                    th.join();
+                for(const auto& e : errors)
+                    if(e) std::rethrow_exception(e);
 
-            // Rebuild the live FITSwcs from the updated header. Without this the
-            // WCS object remains 2-D and WorldCoordinates() returns (0,0) for
-            // every pixel on the second and subsequent push_back calls.
-            fStack->reLoadWCS();
+                printBar(100);
+                std::cout << std::endl;
 
-            // Print 100 % completion bar.
-            double progress= 100.;
-
-            if(!(static_cast<size_t>(progress)%5) && ( progress - static_cast<double>(static_cast<size_t>(progress)) ) < 1e-2 )
-            {
-                int barWidth = 70;
-
-                std::cout << "[";
-                int pos = barWidth * progress/100.;
-                for (int i = 0; i < barWidth; ++i)
-                {
-                    if (i < pos)
-                        std::cout << "=";
-                    else if (i == pos)
-                        std::cout << ">";
-                    else
-                        std::cout << " ";
-                }
-                std::cout << "] " << int(progress) << " %"<<std::endl;
-            }
-
-            wcs.clear();
-            int_pixel.clear();
+                // Append the rebinned layer (data + mask) to the internal cube.
+                _appendLayer(iLayer, masked, weight);
         }
 #pragma endregion
 
@@ -656,6 +922,14 @@ namespace DST
             {
                 switch (m)
                 {
+                    case StackingMethod::VAR:
+                        return "variance";
+                    case StackingMethod::SUM:
+                        return "sum";
+                    case StackingMethod::MAX:
+                        return "max";
+                    case StackingMethod::MIN:
+                        return "min";
                     case StackingMethod::MEAN:
                         return "mean";
                     case StackingMethod::MEDIAN:
@@ -671,6 +945,39 @@ namespace DST
                 return "undefined";
             }
 
+            /**
+             * @details
+             * Uses a simple switch over the `StackingMethod` enumerator.
+             * Returns `"undefined"` as a safe fallback for values that are added to
+             * the enum in the future but not yet handled here.
+             */
+            const std::string stack::methodShortName(const stack::StackingMethod& m)
+            {
+                switch (m)
+                {
+                    case StackingMethod::VAR:
+                        return "VAR";
+                    case StackingMethod::SUM:
+                        return "SUM";
+                    case StackingMethod::MAX:
+                        return "MAX";
+                    case StackingMethod::MIN:
+                        return "MIN";
+                    case StackingMethod::MEAN:
+                        return "AVG";
+                    case StackingMethod::MEDIAN:
+                        return "MED";
+                    case StackingMethod::WEIGHTED_MEAN:
+                        return "WGTAVG";
+                    case StackingMethod::LSF:
+                        return "LSF";
+                    default:
+                        break;
+                }
+
+                return "UNDF";
+            }
+
             const stack::StackingMethod stack::method() const
             {
                 return fMethod;
@@ -678,11 +985,13 @@ namespace DST
 
             std::shared_ptr< const FITScube > stack::getStack() const
             {
+                _trim();
                 return fStack;
             }
 
             std::shared_ptr< const FITScube > stack::getStackAt(const size_t& iL) const
             {
+                _trim();
                 if(!fStack)
                     return nullptr;
 
@@ -691,6 +1000,7 @@ namespace DST
 
             const size_t stack::size() const
             {
+                _trim();
                 if(!fStack)
                     return 0;
 
@@ -711,6 +1021,7 @@ namespace DST
              */
             std::shared_ptr< FITSimg<double> > stack::combine()
             {
+                _trim();
                 if(!fStack || fStack->Size(3) < 1)
                     throw FITSexception(BAD_DIMEN,"DST::stack","combine","No images in stack to combine.");
 
@@ -732,25 +1043,56 @@ namespace DST
                        iK->first.find("CDELT3") != std::string::npos ||
                        iK->first.find("CRPIX3") != std::string::npos ||
                        iK->first.find("CRVAL3") != std::string::npos ||
-                       iK->first.find("CTYPE3") != std::string::npos)
+                       iK->first.find("CTYPE3") != std::string::npos ||
+                       iK->first.find("BUNIT") != std::string::npos)
                         continue; // skip type/size-specific keywords
 
                     result->HDU().ValueForKey(iK->first, iK->second.value(), iK->second.type(), iK->second.comment());
                 }
 
+                DSL::unit oUnit(funit);
+                if(oUnit.dimensionless())
+                    oUnit = DSL::unit("ADU"); // default to ADU for Arbitrary Data Unit if no unit was specified
+
                 switch (fMethod)
                 {
+                    case StackingMethod::SUM:
+                        _stackBySum(result);
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
+                        break;
+                    case StackingMethod::MIN:
+                        _stackByMin(result);
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
+                        break;
+                    case StackingMethod::MAX:
+                        _stackByMax(result);
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
+                        break;
                     case StackingMethod::MEAN:
                         _stackByMean(result);
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
                         break;
                     case StackingMethod::MEDIAN:
                         _stackByMedian(result);
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
                         break;
                     case StackingMethod::WEIGHTED_MEAN:
                         _stackByWeightedMean(result);
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
                         break;
                     case StackingMethod::LSF:
                         _stackByLSF(result);
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
+                        break;
+                    case StackingMethod::MEANOFSQRS:
+                        _stackByMeanOfSqr(result);
+                        oUnit = oUnit * oUnit; // square the unit for mean-of-squares
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
+                        break;
+                    case StackingMethod::VAR:
+                        _stackByVariance(result);
+                        oUnit = oUnit * oUnit; // square the unit for mean-of-squares
+                        result->HDU().ValueForKey("BUNIT", oUnit.asString(), DSL::key_type::fChar, "Physical unit of the stacked image");
                         break;
                     default:
                         throw FITSexception(VALUE_UNDEFINED,"DST::stack","combine","Unknown stacking method.");
@@ -760,6 +1102,210 @@ namespace DST
             }
 
 #pragma region -- private processing methods
+            /**
+             * @details
+             * ### Parallelisation strategy
+             *
+             * The pixel array (length = `stride = Nx × Ny`) is divided into
+             * `n_threads` contiguous chunks, where `n_threads` is the number of
+             * hardware CPU cores reported by `std::thread::hardware_concurrency()`.
+             * Each chunk is processed independently by one `std::thread`; no shared
+             * mutable state is accessed (each thread writes to a disjoint set of output
+             * pixel indices), so no synchronisation primitives are needed.
+             *
+             * ### Data layout
+             *
+             * The internal cube stores all layers in a flat `std::valarray<double>`
+             * with stride `stride = Nx × Ny`.  To extract all layer values for pixel
+             * @f$n@f$, a `std::slice(n, nlayer, stride)` is used:
+             * @f[
+             *   \text{indices} = \{n,\; n+\text{stride},\; n+2\cdot\text{stride},\; \ldots\}
+             * @f]
+             * This pattern is identical across all four combination workers.
+             *
+             * ### Sum computation
+             *
+             * For pixel @f$n@f$:
+             * @f[
+             *   \text{result}[n] = \frac{\sum_{l \,:\, \text{mask}[l]=0} v_{l,n}}
+             *                           {N_\text{valid}}
+             * @f]
+             * where the mask convention is `false` = valid, `true` = masked.
+             */
+            void stack::_stackBySum(std::shared_ptr< FITSimg<double> >& outImg)         const
+            {
+                const std::valarray<double>& all_data = *(fStack->GetData<double>());
+                const std::valarray<bool>&   all_mask =   fStack->GetMask();
+                const size_t stride   = fStack->Size(1) * fStack->Size(2);
+                const size_t nlayer   = fStack->Size(3);
+                const size_t n_pixels = stride;
+
+                const size_t n_threads = std::max(1u, std::thread::hardware_concurrency());
+                const size_t chunk     = (n_pixels + n_threads - 1) / n_threads;
+
+                auto worker = [&](size_t begin, size_t end)
+                {
+                    for(size_t n = begin; n < end; ++n)
+                    {
+                        // Extract the depth-wise slice for pixel n across all layers.
+                        std::valarray<double> pixel_values = all_data[std::slice(n, nlayer, stride)];
+                        std::valarray<bool>   pixel_masks  = all_mask[std::slice(n, nlayer, stride)];
+
+                        if(fClipped.size() > 0)
+                            pixel_masks |= fClipped[std::slice(n, nlayer, stride)]; // apply additional clipping mask
+
+                        // Select only unmasked values (!mask → true where valid).
+                        double sum   = ((std::valarray<double>) pixel_values[!pixel_masks]).sum();
+                        size_t count = ((std::valarray<bool>)   pixel_masks [!pixel_masks]).size();
+
+                        outImg->SetPixelValue(sum, n);
+                    }
+                };
+
+                std::vector<std::thread> threads;
+                threads.reserve(n_threads);
+
+                for(size_t t = 0; t < n_threads; ++t)
+                    threads.emplace_back(worker, t * chunk, std::min((t + 1) * chunk, n_pixels));
+                for(auto& th : threads)
+                    th.join();
+            }
+
+            /**
+             * @details
+             * ### Parallelisation strategy
+             *
+             * The pixel array (length = `stride = Nx × Ny`) is divided into
+             * `n_threads` contiguous chunks, where `n_threads` is the number of
+             * hardware CPU cores reported by `std::thread::hardware_concurrency()`.
+             * Each chunk is processed independently by one `std::thread`; no shared
+             * mutable state is accessed (each thread writes to a disjoint set of output
+             * pixel indices), so no synchronisation primitives are needed.
+             *
+             * ### Data layout
+             *
+             * The internal cube stores all layers in a flat `std::valarray<double>`
+             * with stride `stride = Nx × Ny`.  To extract all layer values for pixel
+             * @f$n@f$, a `std::slice(n, nlayer, stride)` is used:
+             * @f[
+             *   \text{indices} = \{n,\; n+\text{stride},\; n+2\cdot\text{stride},\; \ldots\}
+             * @f]
+             * This pattern is identical across all four combination workers.
+             *
+             * ### Min computation
+             *
+             * For pixel @f$n@f$:
+             * @f[
+             *   \text{result}[n] = \min_{l \,:\, \text{mask}[l]=0} v_{l,n}
+             * @f]
+             * where the mask convention is `false` = valid, `true` = masked.
+             */
+            void stack::_stackByMin(std::shared_ptr< FITSimg<double> >& outImg)         const
+            {
+                const std::valarray<double>& all_data = *(fStack->GetData<double>());
+                const std::valarray<bool>&   all_mask =   fStack->GetMask();
+                const size_t stride   = fStack->Size(1) * fStack->Size(2);
+                const size_t nlayer   = fStack->Size(3);
+                const size_t n_pixels = stride;
+
+                const size_t n_threads = std::max(1u, std::thread::hardware_concurrency());
+                const size_t chunk     = (n_pixels + n_threads - 1) / n_threads;
+
+                auto worker = [&](size_t begin, size_t end)
+                {
+                    for(size_t n = begin; n < end; ++n)
+                    {
+                        // Extract the depth-wise slice for pixel n across all layers.
+                        std::valarray<double> pixel_values = all_data[std::slice(n, nlayer, stride)];
+                        std::valarray<bool>   pixel_masks  = all_mask[std::slice(n, nlayer, stride)];
+
+                        if(fClipped.size() > 0)
+                            pixel_masks |= fClipped[std::slice(n, nlayer, stride)]; // apply additional clipping mask
+
+                        // Select only unmasked values (!mask → true where valid).
+                        double min   = ((std::valarray<double>) pixel_values[!pixel_masks]).min();
+
+                        outImg->SetPixelValue(min, n);
+                    }
+                };
+
+                std::vector<std::thread> threads;
+                threads.reserve(n_threads);
+
+                for(size_t t = 0; t < n_threads; ++t)
+                    threads.emplace_back(worker, t * chunk, std::min((t + 1) * chunk, n_pixels));
+                for(auto& th : threads)
+                    th.join();
+            }
+
+            /**
+             * @details
+             * ### Parallelisation strategy
+             *
+             * The pixel array (length = `stride = Nx × Ny`) is divided into
+             * `n_threads` contiguous chunks, where `n_threads` is the number of
+             * hardware CPU cores reported by `std::thread::hardware_concurrency()`.
+             * Each chunk is processed independently by one `std::thread`; no shared
+             * mutable state is accessed (each thread writes to a disjoint set of output
+             * pixel indices), so no synchronisation primitives are needed.
+             *
+             * ### Data layout
+             *
+             * The internal cube stores all layers in a flat `std::valarray<double>`
+             * with stride `stride = Nx × Ny`.  To extract all layer values for pixel
+             * @f$n@f$, a `std::slice(n, nlayer, stride)` is used:
+             * @f[
+             *   \text{indices} = \{n,\; n+\text{stride},\; n+2\cdot\text{stride},\; \ldots\}
+             * @f]
+             * This pattern is identical across all four combination workers.
+             *
+             * ### Max computation
+             *
+             * For pixel @f$n@f$:
+             * @f[
+             *   \text{result}[n] = \max_{l \,:\, \text{mask}[l]=0} v_{l,n}
+             * @f]
+             * where the mask convention is `false` = valid, `true` = masked.
+             */
+            void stack::_stackByMax(std::shared_ptr< FITSimg<double> >& outImg)         const
+            {
+                const std::valarray<double>& all_data = *(fStack->GetData<double>());
+                const std::valarray<bool>&   all_mask =   fStack->GetMask();
+                const size_t stride   = fStack->Size(1) * fStack->Size(2);
+                const size_t nlayer   = fStack->Size(3);
+                const size_t n_pixels = stride;
+
+                const size_t n_threads = std::max(1u, std::thread::hardware_concurrency());
+                const size_t chunk     = (n_pixels + n_threads - 1) / n_threads;
+
+                auto worker = [&](size_t begin, size_t end)
+                {
+                    for(size_t n = begin; n < end; ++n)
+                    {
+                        // Extract the depth-wise slice for pixel n across all layers.
+                        std::valarray<double> pixel_values = all_data[std::slice(n, nlayer, stride)];
+                        std::valarray<bool>   pixel_masks  = all_mask[std::slice(n, nlayer, stride)];
+
+                        // Apply additional clipping mask if available.
+                        if(fClipped.size() > 0)
+                            pixel_masks |= fClipped[std::slice(n, nlayer, stride)];
+
+                        // Select only unmasked values (!mask → true where valid).
+                        double max   = ((std::valarray<double>) pixel_values[!pixel_masks]).max();
+
+                        outImg->SetPixelValue(max, n);
+                    }
+                };
+
+                std::vector<std::thread> threads;
+                threads.reserve(n_threads);
+
+                for(size_t t = 0; t < n_threads; ++t)
+                    threads.emplace_back(worker, t * chunk, std::min((t + 1) * chunk, n_pixels));
+                for(auto& th : threads)
+                    th.join();
+            }
+
             /**
              * @details
              * ### Parallelisation strategy
@@ -809,6 +1355,9 @@ namespace DST
                         std::valarray<double> pixel_values = all_data[std::slice(n, nlayer, stride)];
                         std::valarray<bool>   pixel_masks  = all_mask[std::slice(n, nlayer, stride)];
 
+                        if(fClipped.size() > 0)
+                            pixel_masks |= fClipped[std::slice(n, nlayer, stride)]; // apply additional clipping mask
+
                         // Select only unmasked values (!mask → true where valid).
                         double sum   = ((std::valarray<double>) pixel_values[!pixel_masks]).sum();
                         size_t count = ((std::valarray<bool>)   pixel_masks [!pixel_masks]).size();
@@ -831,6 +1380,128 @@ namespace DST
                     threads.emplace_back(worker, t * chunk, std::min((t + 1) * chunk, n_pixels));
                 for(auto& th : threads)
                     th.join();
+            }
+
+            /**
+             * @details
+             * ### Parallelisation strategy
+             *
+             * The pixel array (length = `stride = Nx × Ny`) is divided into
+             * `n_threads` contiguous chunks, where `n_threads` is the number of
+             * hardware CPU cores reported by `std::thread::hardware_concurrency()`.
+             * Each chunk is processed independently by one `std::thread`; no shared
+             * mutable state is accessed (each thread writes to a disjoint set of output
+             * pixel indices), so no synchronisation primitives are needed.
+             *
+             * ### Data layout
+             *
+             * The internal cube stores all layers in a flat `std::valarray<double>`
+             * with stride `stride = Nx × Ny`.  To extract all layer values for pixel
+             * @f$n@f$, a `std::slice(n, nlayer, stride)` is used:
+             * @f[
+             *   \text{indices} = \{n,\; n+\text{stride},\; n+2\cdot\text{stride},\; \ldots\}
+             * @f]
+             * This pattern is identical across all four combination workers.
+             *
+             * ### Mean square computation
+             *
+             * For pixel @f$n@f$:
+             * @f[
+             *   \text{result}[n] = \frac{\sum_{l \,:\, \text{mask}[l]=0}(v_{l,n}})^2
+             *                           {N_\text{valid}}
+             * @f]
+             * where the mask convention is `false` = valid, `true` = masked.
+             */
+            void stack::_stackByMeanOfSqr(std::shared_ptr< FITSimg<double> >& outImg)         const
+            {
+                const std::valarray<double>& all_data = *(fStack->GetData<double>());
+                const std::valarray<bool>&   all_mask =   fStack->GetMask();
+                const size_t stride   = fStack->Size(1) * fStack->Size(2);
+                const size_t nlayer   = fStack->Size(3);
+                const size_t n_pixels = stride;
+
+                const size_t n_threads = std::max(1u, std::thread::hardware_concurrency());
+                const size_t chunk     = (n_pixels + n_threads - 1) / n_threads;
+
+                auto worker = [&](size_t begin, size_t end)
+                {
+                    for(size_t n = begin; n < end; ++n)
+                    {
+                        // Extract the depth-wise slice for pixel n across all layers.
+                        std::valarray<double> pixel_values = all_data[std::slice(n, nlayer, stride)];
+                        std::valarray<bool>   pixel_masks  = all_mask[std::slice(n, nlayer, stride)];
+
+                        if(fClipped.size() > 0)
+                            pixel_masks |= fClipped[std::slice(n, nlayer, stride)]; // apply additional clipping mask
+
+                        // Select only unmasked values (!mask → true where valid).
+                        double sum   = ((std::valarray<double>) (pixel_values*pixel_values)[!pixel_masks]).sum();
+                        size_t count = ((std::valarray<bool>)   pixel_masks [!pixel_masks]).size();
+
+                        if(count > 0)
+                            outImg->SetPixelValue(sum / static_cast<double>(count), n);
+                        else
+                        {
+                            // No valid layer for this pixel: output zero and mask it.
+                            outImg->SetPixelValue(0., n);
+                            outImg->MaskPixel(n);
+                        }
+                    }
+                };
+
+                std::vector<std::thread> threads;
+                threads.reserve(n_threads);
+
+                for(size_t t = 0; t < n_threads; ++t)
+                    threads.emplace_back(worker, t * chunk, std::min((t + 1) * chunk, n_pixels));
+                for(auto& th : threads)
+                    th.join();
+            }
+
+            /**
+             * @details
+             * ### Parallelisation strategy
+             *
+             * The pixel array (length = `stride = Nx × Ny`) is divided into
+             * `n_threads` contiguous chunks, where `n_threads` is the number of
+             * hardware CPU cores reported by `std::thread::hardware_concurrency()`.
+             * Each chunk is processed independently by one `std::thread`; no shared
+             * mutable state is accessed (each thread writes to a disjoint set of output
+             * pixel indices), so no synchronisation primitives are needed.
+             *
+             * ### Data layout
+             *
+             * The internal cube stores all layers in a flat `std::valarray<double>`
+             * with stride `stride = Nx × Ny`.  To extract all layer values for pixel
+             * @f$n@f$, a `std::slice(n, nlayer, stride)` is used:
+             * @f[
+             *   \text{indices} = \{n,\; n+\text{stride},\; n+2\cdot\text{stride},\; \ldots\}
+             * @f]
+             * This pattern is identical across all four combination workers.
+             *
+             * ### Mean square computation
+             *
+             * For pixel @f$n@f$:
+             * @f[
+             *   \text{result}[n] = \frac{\sum_{l \,:\, \text{mask}[l]=0}(v_{l,n}})^2
+             *                           {N_\text{valid}}
+             * @f]
+             * where the mask convention is `false` = valid, `true` = masked.
+             */
+            void stack::_stackByVariance(std::shared_ptr< FITSimg<double> >& outImg)         const
+            {
+                std::shared_ptr< FITSimg<double> > meanImg = std::shared_ptr< FITSimg<double> >(new FITSimg<double> ({outImg->Size(1), outImg->Size(2)}));
+                std::shared_ptr< FITSimg<double> > meanOfSqrImg = std::shared_ptr< FITSimg<double> >(new FITSimg<double> ({outImg->Size(1), outImg->Size(2)}));
+                
+                _stackByMean(meanImg);
+                _stackByMeanOfSqr(meanOfSqrImg);
+
+                *(outImg->GetData<double>()) = *(meanOfSqrImg->GetData<double>()) - (*(meanImg->GetData<double>()) * *(meanImg->GetData<double>()));
+
+                meanImg.reset();
+                meanOfSqrImg.reset();
+
+                return;
             }
 
             /**
@@ -873,6 +1544,9 @@ namespace DST
                     {
                         std::valarray<double> pixel_values = all_data[std::slice(n, nlayer, stride)];
                         std::valarray<bool>   pixel_masks  = all_mask[std::slice(n, nlayer, stride)];
+
+                        if(fClipped.size() > 0)
+                            pixel_masks |= fClipped[std::slice(n, nlayer, stride)]; // apply additional clipping mask
 
                         // Collect the unmasked layer values into a contiguous vector.
                         std::valarray<double> unmasked = pixel_values[!pixel_masks];
@@ -953,6 +1627,9 @@ namespace DST
                     {
                         std::valarray<double> pixel_values = all_data[std::slice(n, nlayer, stride)];
                         std::valarray<bool>   pixel_masks  = all_mask[std::slice(n, nlayer, stride)];
+
+                        if(fClipped.size() > 0)
+                            pixel_masks |= fClipped[std::slice(n, nlayer, stride)]; // apply additional clipping mask
 
                         // Element-wise multiply: each layer value is scaled by its weight.
                         pixel_values *= weighted_values; // apply weights to pixel values
@@ -1106,6 +1783,276 @@ namespace DST
 
 #pragma endregion
 
+            /**
+             * @details
+             * Only sets the `fUseWCS` flag read by push_back(); it has no effect on layers
+             * that are already stored.  See push_back() for how the flag changes the way a
+             * frame is added.
+             */
+            void stack::setUseWCS(bool use)
+            {
+                fUseWCS = use;
+            }
+
+            /**
+             * @details
+             * Replaces `fStack` by a cube of @p nLayers layers (via reshapeCube()) that
+             * already contains the reference image in layer 0, and records
+             * `fCapacity = nLayers`, `fFilled = 1`.  Each following push_back() then writes
+             * its layer at index `fFilled` (see _appendLayer()) instead of reallocating and
+             * copying the whole cube.
+             *
+             * The call is a no-op when @p nLayers < 2 or when a cube was already reserved.
+             * Layers that are never filled are removed by _trim().
+             *
+             * @throw FITSexception (`BAD_DIMEN`) if a frame was already pushed
+             *        (`fWeights.size() != 1`): the call is only valid right after construction.
+             */
+            void stack::reserve(size_t nLayers)
+            {
+                if(nLayers < 2 || fCapacity > 0)
+                    return;
+                if(fWeights.size() != 1)
+                    throw FITSexception(BAD_DIMEN,"DST::stack","reserve","reserve() must be called before any push_back().");
+
+                fStack    = reshapeCube(*fStack, nLayers, 1);
+                fCapacity = nLayers;
+                fFilled   = 1;
+            }
+
+            /**
+             * @details
+             * Does nothing unless reserve() was used.  Otherwise, if fewer layers were filled
+             * than reserved (`fFilled < fCapacity`), the cube is rebuilt with exactly
+             * `fFilled` layers (via reshapeCube()), so that the combination workers, which
+             * take the layer count from the cube, never see empty layers.  Finally the
+             * reservation is forgotten (`fCapacity = fFilled = 0`): the cube is exactly
+             * sized, and any later push_back() uses the slow growing path.
+             *
+             * It is cheap when the reservation was exact (only bookkeeping), and it is called
+             * at the entry of every method that reads the layer count or the data, hence the
+             * `const` qualifier and the `mutable` members.
+             */
+            void stack::_trim() const
+            {
+                if(fCapacity == 0)
+                    return;
+
+                if(fFilled < fCapacity)
+                    fStack = reshapeCube(*fStack, fFilled, fFilled);
+
+                fCapacity = 0;
+                fFilled   = 0;
+            }
+
+            /**
+             * @details
+             * Decision order:
+             *   1. different pixel dimensions → `false` (resampling is required);
+             *   2. neither the stack nor @p image has a sky WCS → `true`;
+             *   3. only one of them has a sky WCS → `false`;
+             *   4. both have one → `true` only if their WCS keyword signatures on axes 1 and 2
+             *      are identical (see wcsSignature()).
+             *
+             * A `false` answer is always safe (the frame is then reprojected, which gives the
+             * identity for equal grids, only slower); a `true` answer allows a plain pixel copy.
+             */
+            bool stack::_sameGrid(const FITScube& image) const
+            {
+                if(image.Size(1) != fStack->Size(1) || image.Size(2) != fStack->Size(2))
+                    return false;
+
+                const bool a = hasCelestialKeys(*fStack);
+                const bool b = hasCelestialKeys(image);
+                if(!a && !b)
+                    return true;   // neither has a sky WCS: pixel grids are the same by definition
+                if(a != b)
+                    return false;
+
+                return wcsSignature(*fStack) == wcsSignature(image);
+            }
+
+            /**
+             * @details
+             * Two storage strategies:
+             *   - **Pre-allocated cube** (reserve() used and not full): the layer is copied
+             *     into slot `fFilled` of `fStack`, flagged pixels are masked at
+             *     `fFilled*stride + i`, and `fFilled` is incremented.  The header and WCS are
+             *     already correct, so nothing else is needed.
+             *   - **Otherwise**: any pending reservation is trimmed, flagged pixels are masked in
+             *     @p layer, and FITSimg::AddLayer() grows the cube (this reallocates and copies
+             *     the whole cube).  The layer-axis keywords are then (re)written and the WCS
+             *     reloaded, since the cube may have just become 3-D.
+             *
+             * In both cases @p weight is appended to `fWeights`.
+             *
+             * @param layer   Finished layer, same size as the reference image.
+             * @param masked  One flag per pixel of @p layer (non-zero = mask the pixel).
+             * @param weight  Weight of this layer for `WEIGHTED_MEAN` stacking.
+             */
+            void stack::_appendLayer(FITSimg<double>& layer, const std::vector<uint8_t>& masked, const double& weight)
+            {
+                if(fCapacity > 0 && fFilled < fCapacity)
+                {
+                    // Pre-allocated cube: write the layer in place.
+                    const size_t stride = layer.Nelements();
+                    const size_t offset = fFilled * stride;
+
+                    (*fStack->GetData<double>())[std::slice(offset, stride, 1)] = *layer.GetData<double>();
+
+                    std::vector<size_t> idx;
+                    for(size_t i = 0; i < masked.size(); ++i)
+                        if(masked[i]) idx.push_back(offset + i);
+                    if(!idx.empty())
+                        fStack->MaskPixels(idx);
+
+                    ++fFilled;
+                    fWeights.push_back(weight);
+                    return;
+                }
+
+                // Not pre-allocated (or capacity exceeded): grow the cube the slow way.
+                _trim();
+                for(size_t i = 0; i < masked.size(); ++i)
+                    if(masked[i]) layer.MaskPixel(i);
+
+                fStack->AddLayer(layer);
+                fWeights.push_back(weight);
+
+                // Inject trivial axis-3 WCS keywords so WCSLIB can parse a valid NAXIS=3 header
+                // (plain linear axis: layer index with unit scale), then rebuild the WCS.
+                fStack->HDU().ValueForKey("CTYPE3", std::string("FRAME"),   DSL::fChar, "Layer index axis");
+                fStack->HDU().ValueForKey("CRPIX3", 1.0,               "Reference pixel layer axis");
+                fStack->HDU().ValueForKey("CRVAL3", 0.0,               "Reference value layer axis");
+                fStack->HDU().ValueForKey("CDELT3", 1.0,               "Pixel scale layer axis");
+                fStack->reLoadWCS();
+            }
+
+            /**
+             * @details Convenience overload: symmetric clipping, i.e.
+             * `setSigmaClip(sigma, sigma)` with the default number of iterations.
+             */
+            void stack::setSigmaClip(double sigma)
+            {
+                setSigmaClip(sigma, sigma);
+            }
+
+            /**
+             * @details Empties `fClipped`; the following combine() calls use every unmasked
+             * sample again.
+             */
+            void stack::clearSigmaClip()
+            {
+                fClipped.resize(0);
+            }
+
+            /**
+             * @details
+             * ### Algorithm (per pixel, across layers)
+             *
+             * 1. Start from the valid samples: not masked in the cube and finite.
+             * 2. While at least 3 samples remain and fewer than @p maxIter passes were done:
+             *    compute the mean @f$\mu@f$ and the sample standard deviation
+             *    @f$\sigma=\sqrt{\sum(v-\mu)^2/(N-1)}@f$ with two passes (stable, never
+             *    negative), then reject every sample with
+             *    @f$v>\mu+k_\text{high}\sigma@f$ or @f$v<\mu-k_\text{low}\sigma@f$.
+             *    Stop when nothing was rejected, or when @f$\sigma=0@f$ (constant pixel).
+             * 3. Rejected samples are flagged in `fClipped`, which every combination worker
+             *    ORs with the cube mask.
+             *
+             * The statistics always start from the original data (not from a previous
+             * clipping), so calling the function twice gives the same result.  Pixels are
+             * independent, so they are split in contiguous chunks over all hardware threads,
+             * each thread writing a disjoint part of the new mask, which replaces `fClipped`
+             * at the end.
+             *
+             * @throw FITSexception (`VALUE_UNDEFINED`) if @p kLow or @p kHigh is not finite and > 0.
+             * @throw FITSexception (`BAD_DIMEN`)       if the stack is empty.
+             */
+            void stack::setSigmaClip(double kLow, double kHigh, size_t maxIter)
+            {
+                _trim();
+                if(!(kLow > 0.) || !(kHigh > 0.) || !std::isfinite(kLow) || !std::isfinite(kHigh))
+                    throw FITSexception(VALUE_UNDEFINED,"DST::stack","setSigmaClip","Clipping thresholds must be finite and strictly positive.");
+                if(!fStack || fStack->Size(3) < 1)
+                    throw FITSexception(BAD_DIMEN,"DST::stack","setSigmaClip","No images in stack to clip.");
+
+                const std::valarray<double>& all_data = *(fStack->GetData<double>());
+                const std::valarray<bool>&   all_mask =   fStack->GetMask();
+                const size_t stride   = fStack->Size(1) * fStack->Size(2);
+                const size_t nlayer   = fStack->Size(3);
+
+                // Fresh mask: statistics always come from the original data (never from a
+                // previous clipping), so repeated calls are idempotent.
+                std::valarray<bool> clipped(false, stride * nlayer);
+
+                const size_t n_threads = std::max(1u, std::thread::hardware_concurrency());
+                const size_t chunk     = (stride + n_threads - 1) / n_threads;
+
+                auto worker = [&](size_t begin, size_t end)
+                {
+                    std::vector<char> valid(nlayer);
+                    for(size_t n = begin; n < end; ++n)
+                    {
+                        size_t count = 0;
+                        for(size_t l = 0; l < nlayer; ++l)
+                        {
+                            const size_t idx = n + l * stride;
+                            valid[l] = (all_mask.size() == 0 || !all_mask[idx]) && std::isfinite(all_data[idx]);
+                            count += valid[l];
+                        }
+
+                        for(size_t it = 0; it < maxIter && count >= 3; ++it)
+                        {
+                            // Two-pass mean / sample variance (numerically stable, N-1).
+                            double mean = 0.;
+                            for(size_t l = 0; l < nlayer; ++l)
+                                if(valid[l]) mean += all_data[n + l * stride];
+                            mean /= static_cast<double>(count);
+
+                            double ss = 0.;
+                            for(size_t l = 0; l < nlayer; ++l)
+                                if(valid[l])
+                                {
+                                    const double d = all_data[n + l * stride] - mean;
+                                    ss += d * d;
+                                }
+                            const double sigma = std::sqrt(ss / static_cast<double>(count - 1));
+
+                            // Constant pixel stack: nothing can be an outlier.
+                            if(!(sigma > 0.)) break;
+
+                            const double lo = mean - kLow  * sigma;
+                            const double hi = mean + kHigh * sigma;
+
+                            bool changed = false;
+                            for(size_t l = 0; l < nlayer; ++l)
+                            {
+                                if(!valid[l]) continue;
+                                const double v = all_data[n + l * stride];
+                                if(v > hi || v < lo)
+                                {
+                                    valid[l] = 0;
+                                    clipped[n + l * stride] = true;
+                                    --count;
+                                    changed = true;
+                                }
+                            }
+                            if(!changed) break;
+                        }
+                    }
+                };
+
+                std::vector<std::thread> threads;
+                threads.reserve(n_threads);
+                for(size_t t = 0; t < n_threads; ++t)
+                    threads.emplace_back(worker, t * chunk, std::min((t + 1) * chunk, stride));
+                for(auto& th : threads)
+                    th.join();
+
+                fClipped = std::move(clipped);
+            }
+
 #pragma endregion
 
 #pragma region -- dump
@@ -1118,6 +2065,7 @@ namespace DST
              */
             void stack::PrintInfo(std::ostream& os) const
             {
+                _trim();
                 os << "DST::stack dump:" << std::endl;
                 os << "  Stacking method: " << methodName(fMethod) << std::endl;
                 os << "  Number of layers: " << fStack->Size(3) << std::endl;
